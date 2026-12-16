@@ -751,6 +751,11 @@ Okular::Document::OpenResult PDFGenerator::loadDocumentWithPassword(const QStrin
 
 Okular::Document::OpenResult PDFGenerator::loadDocumentFromDataWithPassword(const QByteArray &fileData, QList<Okular::Page *> &pagesVector, const QString &password)
 {
+    // ========== begin v3d ==========
+    if (document() != nullptr) {
+        modelManager.SetDocument(document());
+    }
+    // ========== end v3d ==========
 #ifndef NDEBUG
     if (pdfdoc) {
         qCDebug(OkularPdfDebug) << "PDFGenerator: multiple calls to loadDocument. Check it.";
@@ -768,6 +773,20 @@ Okular::Document::OpenResult PDFGenerator::init(QList<Okular::Page *> &pagesVect
     if (!pdfdoc) {
         return Okular::Document::OpenError;
     }
+
+    // ========== begin v3d ==========
+    // A (new) document is being loaded into this generator: drop the previous
+    // document's cached page backgrounds and last composite so no stale 2D
+    // content is served for the new document's pages (m_BackgroundCache is
+    // keyed only by page/size/rotation, so a same-sized page would otherwise
+    // return the old document's background). The 3D model state itself is
+    // reset in SetDocument() -> V3dModelManager::Clear(). Guarded with the
+    // same userMutex image() uses for these caches.
+    userMutex()->lock();
+    m_BackgroundCache.clear();
+    m_LastPageImage = {};
+    userMutex()->unlock();
+    // ========== end v3d ==========
 
     if (pdfdoc->isLocked()) {
         pdfdoc->unlock(password.toLatin1(), password.toLatin1());
@@ -1310,8 +1329,128 @@ static bool shouldAbortRenderCallback(const QVariant &vPayload)
     return payload->request->shouldAbortRender();
 }
 
+void PDFGenerator::renderV3dModels(QImage &img, Okular::PixmapRequest *request)
+{
+    // Skip v3d Vulkan rendering for thumbnail requests -- use the pre-rendered
+    // PDF bitmap preview instead. Thumbnails should be static, non-interactive.
+    if (!img.isNull() && img.format() != QImage::Format_Mono && !modelManager.Empty()) {
+        bool isThumbnail = (request->priority() == THUMBNAILS_PRIO || request->priority() == THUMBNAILS_PRELOAD_PRIO);
+        // Background preloads of adjacent pages must not drive the shared
+        // renderer: each v3d page fits to a slightly different size, so a
+        // fresh preload render would flip the renderer's size and force the
+        // next visible render (e.g. the first drag frame after entering a
+        // presentation) into a full resource recreation. Serve the page's
+        // last rendered image (scaled) instead; the page gets a true render
+        // the first time it is actually viewed.
+        bool isPreload = (request->priority() == PAGEVIEW_PRELOAD_PRIO || request->priority() == PRESENTATION_PRELOAD_PRIO);
+
+        size_t pageNumber = (size_t)request->page()->number();
+
+        // Lock-scoped snapshot: the per-model calls below (CacheRequest,
+        // RenderModel/CachedModelImage) each re-take the model mutex, so the
+        // loop must not hold a reference into the manager's model vector
+        // across them.
+        const auto modelBounds = modelManager.ModelBoundsSnapshot(pageNumber);
+        int i = 0;
+        for (const auto& bounds : modelBounds) {
+            if (!isThumbnail) {
+                int xMin = (int)(request->width() * bounds.minBound.x);
+                int xMax = (int)(request->width() * bounds.maxBound.x);
+                int yMin = (int)(request->height() * bounds.minBound.y);
+                int yMax = (int)(request->height() * bounds.maxBound.y);
+                int imageWidth = xMax - xMin;
+                int imageHeight = yMax - yMin;
+
+                modelManager.CacheRequest(request);
+
+                QImage image = isPreload
+                    ? modelManager.CachedModelImage(pageNumber, i, imageWidth, imageHeight)
+                    : modelManager.RenderModel(pageNumber, i, imageWidth, imageHeight);
+
+                if (!image.isNull()) {
+                    QPainter painter{ &img };
+
+                    if (request->isTile()) {
+                        painter.drawImage(xMin - request->normalizedRect().left * request->width(), yMin - request->normalizedRect().top * request->height(), image);
+                    } else {
+                        painter.drawImage(xMin, yMin, image);
+                    }
+                }
+            }
+
+            ++i;
+        }
+    }
+
+    modelManager.DrawMouseBoundaries(&img, request->pageNumber());
+
+    // Remember the last rendered page image (final composite, after the v3d
+    // sub-images were drawn on top) for stale-serving; see the top of
+    // image(). Implicitly shared -- no pixel duplication.
+    if (!request->isTile() && !img.isNull()) {
+        m_LastPageImage = { request->page()->number(), QSize(request->width(), request->height()), img };
+    }
+}
+
 QImage PDFGenerator::image(Okular::PixmapRequest *request)
 {
+    // ========== begin v3d ==========
+    // Presentation-mode preloads of adjacent pages (PRESENTATION_PRELOAD_PRIO)
+    // never render: the PresentationWidget re-issues them on every drag frame
+    // (its hasPixmap() gate compares CSS pixels against the stored device-
+    // pixel pixmaps, which never matches at devicePixelRatio != 1), so any
+    // fresh render here is cancelled by the next frame's priority-0 request
+    // before it can complete and repeats on the following frame -- the churn
+    // behind the "first few rotations stutter" in v3d documents. Return an
+    // empty image instead: the page renders in full the first time it is
+    // actually displayed. Gated on v3d content so plain PDFs keep the usual
+    // preload behavior.
+    if (!request->isTile() && request->priority() == PRESENTATION_PRELOAD_PRIO && !modelManager.Empty()) {
+        return QImage();
+    }
+    // While the user is actively driving the presentation window (same
+    // screen), serve PageView-priority (non-tile) requests from the last
+    // rendered page image instead of re-rendering: Okular's priority-0
+    // presentation request cancels the PageView's executing request on every
+    // drag frame (Document::requestPixmaps -> cancelRenderingBecauseOf ->
+    // notifyContentsCleared -> queued slotRequestVisiblePixmaps), which
+    // otherwise starts a catch-up render loop whose poppler + v3d renders
+    // fight the presentation's own renders for the GPU and the model mutex
+    // (the "normal window lags the presentation window" effect).
+    const bool isPreloadRequest =
+        (request->priority() == PAGEVIEW_PRELOAD_PRIO || request->priority() == PRESENTATION_PRELOAD_PRIO);
+    if (!request->isTile() &&
+        (request->priority() == PAGEVIEW_PRIO || isPreloadRequest) &&
+        modelManager.ShouldSuppressPageViewRender()) {
+        userMutex()->lock();
+        if (m_LastPageImage.page == request->page()->number() && !m_LastPageImage.image.isNull()) {
+            QImage cached = m_LastPageImage.image; // implicitly shared copy
+            userMutex()->unlock();
+            if (cached.size() != QSize(request->width(), request->height())) {
+                cached = cached.scaled(request->width(), request->height(), Qt::IgnoreAspectRatio, Qt::FastTransformation);
+            }
+            return cached;
+        }
+        // Preload of a different page: serve its cached static background
+        // (poppler output without the v3d model) if we have it. The
+        // PresentationWidget re-issues these preloads on every drag frame
+        // (its hasPixmap() check compares CSS pixels against device-pixel
+        // pixmaps and never matches when the device pixel ratio is not 1);
+        // serving the cache makes the churn costless. First time around we
+        // fall through and render once, which also warms the cache.
+        if (isPreloadRequest) {
+            BackgroundKey bgKey{ request->page()->number(), request->width(), request->height(), (int)request->page()->rotation() };
+            auto it = m_BackgroundCache.constFind(bgKey);
+            if (it != m_BackgroundCache.constEnd() && !it.value().isNull()) {
+                QImage cached = it.value(); // implicitly shared copy
+                userMutex()->unlock();
+                return cached;
+            }
+        }
+        userMutex()->unlock();
+    }
+    // ========== end v3d ==========
+
     // debug requests to this (xpdf) generator
     // qCDebug(OkularPdfDebug) << "id: " << request->id << " is requesting " << (request->async ? "ASYNC" : "sync") <<  " pixmap for page " << request->page->number() << " [" << request->width << " x " << request->height << "].";
 
@@ -1343,8 +1482,26 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
     std::unique_ptr<Poppler::Page> p = pdfdoc->page(page->number());
 
     // 2. Take data from outputdev and attach it to the Page
+    // v3d: background cache, see m_BackgroundCache
+    // Only pages that actually carry v3d models use the cache: it is keyed by
+    // page/size/rotation only, so on any other page it would serve stale
+    // poppler output after content changes (JavaScript-driven form/field
+    // visibility, e.g. animate-package animations, layer toggles, form edits).
+    const bool bgCacheable = !request->isTile() && !modelManager.ModelBoundsSnapshot((size_t)page->number()).empty();
+    BackgroundKey bgKey{ page->number(), request->width(), request->height(), (int)page->rotation() };
+    bool bgHit = false;
     QImage img;
-    if (p) {
+    if (bgCacheable) {
+        auto it = m_BackgroundCache.constFind(bgKey);
+        if (it != m_BackgroundCache.constEnd() && !it.value().isNull()) {
+            img = it.value();
+            bgHit = true;
+        }
+    }
+    if (!p) {
+        img = QImage(request->width(), request->height(), QImage::Format_Mono);
+        img.fill(Qt::white);
+    } else if (!bgHit) {
         if (request->isTile()) {
             const QRect rect = request->normalizedRect().geometry(request->width(), request->height());
             if (request->partialUpdatesWanted()) {
@@ -1364,9 +1521,14 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
                 img = p->renderToImage(fakeDpiX, fakeDpiY, -1, -1, -1, -1, Poppler::Page::Rotate0, nullptr, nullptr, shouldAbortRenderCallback, QVariant::fromValue(&payload));
             }
         }
-    } else {
-        img = QImage(request->width(), request->height(), QImage::Format_Mono);
-        img.fill(Qt::white);
+    }
+    // v3d: store the fresh background for the next same (page, size, rotation)
+    // request; bounded to 8 entries (clear-all on overflow)
+    if (bgCacheable && p && !img.isNull() && !bgHit && !request->shouldAbortRender()) {
+        if (m_BackgroundCache.size() >= 8) {
+            m_BackgroundCache.clear();
+        }
+        m_BackgroundCache.insert(bgKey, img);
     }
 
     if (p && genObjectRects) {
@@ -1380,41 +1542,18 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
     }
 
     // ========== begin v3d ==========
-    // Skip v3d Vulkan rendering for thumbnail requests — use the pre-rendered
-    // PDF bitmap preview instead. Thumbnails should be static, non-interactive.
-    if (!img.isNull() && img.format() != QImage::Format_Mono && !modelManager.Empty()) {
-        bool isThumbnail = (request->priority() == THUMBNAILS_PRIO || request->priority() == THUMBNAILS_PRELOAD_PRIO);
-
-        size_t pageNumber = (size_t)request->page()->number();
-
-        int i = 0;
-        for (auto& model : modelManager.Models(pageNumber)) {
-            if (!isThumbnail) {
-                int xMin = (int)(request->width() * model.minBound.x);
-                int xMax = (int)(request->width() * model.maxBound.x);
-                int yMin = (int)(request->height() * model.minBound.y);
-                int yMax = (int)(request->height() * model.maxBound.y);
-                int imageWidth = xMax - xMin;
-                int imageHeight = yMax - yMin;
-
-                modelManager.CacheRequest(request);
-
-                QImage image = modelManager.RenderModel(pageNumber, i, imageWidth, imageHeight);
-
-                QPainter painter{ &img };
-
-                if (request->isTile()) {
-                    painter.drawImage(xMin - request->normalizedRect().left * request->width(), yMin - request->normalizedRect().top * request->height(), image);
-                } else {
-                    painter.drawImage(xMin, yMin, image);
-                }
-            }
-
-            ++i;
-        }
+    // v3d exception boundary (see v3d-Common/CMakeLists.txt): rendering and
+    // cache updates run code compiled with exceptions on this worker thread
+    // while the core frames around it are not -- contain failures here so
+    // the page is served without the 3D overlay instead of unwinding into
+    // them.
+    try {
+        renderV3dModels(img, request);
+    } catch (const std::exception& e) {
+        std::cerr << "v3d: pixmap request failed: " << e.what() << "; serving the page without the 3D model." << std::endl;
+    } catch (...) {
+        std::cerr << "v3d: pixmap request failed (unknown exception); serving the page without the 3D model." << std::endl;
     }
-
-    modelManager.DrawMouseBoundaries(&img, request->pageNumber());
     // ========== end v3d ==========
 
     // 3. UNLOCK [re-enables shared access]
@@ -1978,73 +2117,89 @@ void PDFGenerator::addSynopsisChildren(const QList<Poppler::OutlineItem> &outlin
     }
 }
 
+void PDFGenerator::addV3dModelsFromAnnotation(Poppler::Annotation *annotation, Okular::Page *page)
+{
+    Poppler::RichMediaAnnotation *richMedia = dynamic_cast<Poppler::RichMediaAnnotation *>(annotation);
+    if (richMedia == nullptr) {
+        return;
+    }
+
+    Poppler::RichMediaAnnotation::Content *content = richMedia->content();
+    if (content == nullptr) {
+        return;
+    }
+
+    QList<Poppler::RichMediaAnnotation::Asset *> assets = content->assets();
+
+    for (Poppler::RichMediaAnnotation::Asset *asset : assets) {
+        if (asset == nullptr) {
+            continue;
+        }
+
+        Poppler::EmbeddedFile *embeddedFile = asset->embeddedFile();
+        if (embeddedFile == nullptr) {
+            continue;
+        }
+
+        QByteArray fileData = embeddedFile->data();
+
+        // Only run zlib on data that actually looks like a gzip
+        // stream: gzip-hpp reports failure via return value instead
+        // of throwing, and a non-gzip payload is just noise to skip.
+        bool isGzip = (fileData.size() >= 2 &&
+                       static_cast<unsigned char>(fileData[0]) == 0x1f &&
+                       static_cast<unsigned char>(fileData[1]) == 0x8b);
+
+        if (!isGzip) {
+            std::cerr << "v3d: embedded file is not gzip-compressed, skipping." << std::endl;
+            continue;
+        }
+
+        std::string decompressedData;
+        gzip::Decompressor decompressor;
+        if (!decompressor.decompress(decompressedData, fileData.data(), fileData.size())) {
+            std::cerr << "v3d: failed to decompress embedded file, skipping." << std::endl;
+            continue;
+        }
+
+        if (decompressedData.empty()) {
+            std::cerr << "v3d: embedded file decompressed to empty data, skipping." << std::endl;
+            continue;
+        }
+
+        xdr::memixstream xdrFile{ (uint8_t*)decompressedData.data(), decompressedData.size() };
+
+        QRectF bound = annotation->boundary().normalized();
+
+        glm::vec2 minBound{ bound.left(), bound.top() };
+        glm::vec2 maxBound{ bound.right(), bound.bottom() };
+
+        modelManager.AddModel(V3dModel{ xdrFile, minBound, maxBound, decompressedData.size() }, page->number());
+    }
+}
+
 void PDFGenerator::addAnnotations(Poppler::Page *popplerPage, Okular::Page *page)
 {
     QSet<Poppler::Annotation::SubType> subtypes;
     subtypes << Poppler::Annotation::AFileAttachment << Poppler::Annotation::ASound << Poppler::Annotation::AMovie << Poppler::Annotation::AWidget << Poppler::Annotation::AScreen << Poppler::Annotation::AText << Poppler::Annotation::ALine
-             << Poppler::Annotation::AGeom << Poppler::Annotation::AHighlight << Poppler::Annotation::AInk << Poppler::Annotation::AStamp << Poppler::Annotation::ACaret;
+             << Poppler::Annotation::AGeom << Poppler::Annotation::AHighlight << Poppler::Annotation::AInk << Poppler::Annotation::AStamp << Poppler::Annotation::ACaret
+             << Poppler::Annotation::ARichMedia;
 
     std::vector<std::unique_ptr<Poppler::Annotation>> popplerAnnotations = popplerPage->annotations(subtypes);
 
     for (auto &a : popplerAnnotations) {
         // ========== begin v3d ==========
         if (a->subType() == Poppler::Annotation::SubType::ARichMedia) {
-            QRectF bound = a->boundary();
-            bound = bound.normalized();
-
-            Poppler::RichMediaAnnotation* richMedia = dynamic_cast<Poppler::RichMediaAnnotation*>(a.get());
-            if (richMedia == nullptr) {
-                continue;
-            }
-
-            Poppler::RichMediaAnnotation::Content* content = richMedia->content();
-            if (content == nullptr) {
-                continue;
-            }
-
-            QList<Poppler::RichMediaAnnotation::Asset*> assets = content->assets();
-
-            for (Poppler::RichMediaAnnotation::Asset* asset : assets) {
-                if (asset == nullptr) {
-                    continue;
-                }
-
-                Poppler::EmbeddedFile* embeddedFile = asset->embeddedFile();
-                if (embeddedFile == nullptr) {
-                    continue;
-                }
-
-                QByteArray fileData = embeddedFile->data();
-
-                // Guard: check for gzip magic bytes before decompressing.
-                // gzip-hpp throws on bad data but exceptions are disabled in this build
-                // (-fno-exceptions), so a throw would abort the process.
-                bool isGzip = (fileData.size() >= 2 &&
-                               static_cast<unsigned char>(fileData[0]) == 0x1f &&
-                               static_cast<unsigned char>(fileData[1]) == 0x8b);
-
-                if (!isGzip) {
-                    std::cerr << "v3d: embedded file is not gzip-compressed, skipping." << std::endl;
-                    continue;
-                }
-
-                std::string decompressedData = gzip::decompress(fileData.data(), fileData.size());
-
-                if (decompressedData.empty()) {
-                    std::cerr << "v3d: embedded file decompressed to empty data, skipping." << std::endl;
-                    continue;
-                }
-
-                xdr::memixstream xdrFile{ (uint8_t*)decompressedData.data(), decompressedData.size() };
-
-                QRectF bound = a->boundary();
-                bound = bound.normalized();
-
-                glm::vec2 minBound{ bound.left(), bound.top() };
-                glm::vec2 maxBound{ bound.right(), bound.bottom() };
-
-                modelManager.AddModel(V3dModel{ xdrFile, minBound, maxBound, decompressedData.size() }, page->number());
-
+            // v3d exception boundary (see v3d-Common/CMakeLists.txt): the v3d
+            // parsing stack is compiled with exceptions while the host frames
+            // above are not, so a failure must be contained here -- it skips
+            // only this model instead of unwinding into them.
+            try {
+                addV3dModelsFromAnnotation(a.get(), page);
+            } catch (const std::exception& e) {
+                std::cerr << "v3d: failed to process embedded model: " << e.what() << ", skipping." << std::endl;
+            } catch (...) {
+                std::cerr << "v3d: failed to process embedded model (unknown exception), skipping." << std::endl;
             }
         }
         // ========== end v3d ==========
