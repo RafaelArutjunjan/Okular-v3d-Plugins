@@ -838,6 +838,15 @@ Okular::Document::OpenResult PDFGenerator::init(QList<Okular::Page *> &pagesVect
     // update the configuration
     reparseConfig();
 
+    // Layer (optional content) changes alter what poppler draws without any
+    // field visibility change: invalidate the cached backgrounds.
+    if (pdfdoc->hasOptionalContent()) {
+        QAbstractItemModel *ocModel = pdfdoc->optionalContentModel();
+        auto bumpGeneration = [this]() { ++m_CacheGeneration; };
+        connect(ocModel, &QAbstractItemModel::dataChanged, this, bumpGeneration);
+        connect(ocModel, &QAbstractItemModel::modelReset, this, bumpGeneration);
+    }
+
     // create annotation proxy
     annotProxy = new PopplerAnnotationProxy(pdfdoc.get(), userMutex(), &annotationsOnOpenHash);
 
@@ -1392,6 +1401,47 @@ void PDFGenerator::renderV3dModels(QImage &img, Okular::PixmapRequest *request)
     }
 }
 
+PDFGenerator::BackgroundKey PDFGenerator::backgroundKeyFor(const Okular::PixmapRequest *request, bool &cacheable)
+{
+    const Okular::Page *page = request->page();
+    BackgroundKey key;
+    key.page = page->number();
+    key.width = request->width();
+    key.height = request->height();
+    key.rotation = (int)page->rotation();
+    key.generation = m_CacheGeneration.load();
+
+    cacheable = false;
+    if (request->isTile()) {
+        return key;
+    }
+    if (!modelManager.ModelBoundsSnapshot((size_t)page->number()).empty()) {
+        cacheable = true;
+        return key;
+    }
+
+    // Frame-switching pages (animate package): two or more form fields, all
+    // push buttons. The key records which of them are visible, so each
+    // animation frame is a separate cache entry. Any other kind of field
+    // (text, check box, choice, signature) can change the rendering without
+    // changing visibility, so such pages are never cached.
+    const QList<Okular::FormField *> fields = page->formFields();
+    if (fields.size() < 2) {
+        return key;
+    }
+    quint64 sig = 1469598103934665603ULL; // FNV-1a
+    for (const Okular::FormField *field : fields) {
+        if (field->type() != Okular::FormField::FormButton || static_cast<const Okular::FormFieldButton *>(field)->buttonType() != Okular::FormFieldButton::Push) {
+            return key;
+        }
+        sig ^= field->isVisible() ? 0x9e3779b97f4a7c15ULL : 0x7f4a7c15ULL;
+        sig *= 1099511628211ULL;
+    }
+    key.stateSig = sig;
+    cacheable = true;
+    return key;
+}
+
 QImage PDFGenerator::image(Okular::PixmapRequest *request)
 {
     // ========== begin v3d ==========
@@ -1439,10 +1489,11 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
         // serving the cache makes the churn costless. First time around we
         // fall through and render once, which also warms the cache.
         if (isPreloadRequest) {
-            BackgroundKey bgKey{ request->page()->number(), request->width(), request->height(), (int)request->page()->rotation() };
-            auto it = m_BackgroundCache.constFind(bgKey);
-            if (it != m_BackgroundCache.constEnd() && !it.value().isNull()) {
-                QImage cached = it.value(); // implicitly shared copy
+            bool preloadCacheable = false;
+            const BackgroundKey bgKey = backgroundKeyFor(request, preloadCacheable);
+            const QImage *hit = preloadCacheable ? m_BackgroundCache.object(bgKey) : nullptr;
+            if (hit != nullptr && !hit->isNull()) {
+                QImage cached = *hit; // implicitly shared copy
                 userMutex()->unlock();
                 return cached;
             }
@@ -1482,19 +1533,18 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
     std::unique_ptr<Poppler::Page> p = pdfdoc->page(page->number());
 
     // 2. Take data from outputdev and attach it to the Page
-    // v3d: background cache, see m_BackgroundCache
-    // Only pages that actually carry v3d models use the cache: it is keyed by
-    // page/size/rotation only, so on any other page it would serve stale
-    // poppler output after content changes (JavaScript-driven form/field
-    // visibility, e.g. animate-package animations, layer toggles, form edits).
-    const bool bgCacheable = !request->isTile() && !modelManager.ModelBoundsSnapshot((size_t)page->number()).empty();
-    BackgroundKey bgKey{ page->number(), request->width(), request->height(), (int)page->rotation() };
+    // Background cache, see m_BackgroundCache: v3d pages and pages whose
+    // frames are switched by JavaScript are cached; everything else is
+    // rendered exactly as stock Okular does (a cache keyed on geometry alone
+    // would serve stale output after layer toggles or form edits).
+    bool bgCacheable = false;
+    const BackgroundKey bgKey = backgroundKeyFor(request, bgCacheable);
     bool bgHit = false;
     QImage img;
     if (bgCacheable) {
-        auto it = m_BackgroundCache.constFind(bgKey);
-        if (it != m_BackgroundCache.constEnd() && !it.value().isNull()) {
-            img = it.value();
+        const QImage *hit = m_BackgroundCache.object(bgKey);
+        if (hit != nullptr && !hit->isNull()) {
+            img = *hit; // implicitly shared, no pixel copy
             bgHit = true;
         }
     }
@@ -1522,13 +1572,15 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
             }
         }
     }
-    // v3d: store the fresh background for the next same (page, size, rotation)
-    // request; bounded to 8 entries (clear-all on overflow)
+    // Store the fresh background for the next request in the same state
+    // The state is re-read after rendering: JavaScript runs on the GUI thread
+    // and may have switched frames while poppler was drawing, in which case
+    // the image does not belong under the key computed before.
     if (bgCacheable && p && !img.isNull() && !bgHit && !request->shouldAbortRender()) {
-        if (m_BackgroundCache.size() >= 8) {
-            m_BackgroundCache.clear();
+        bool stillCacheable = false;
+        if (backgroundKeyFor(request, stillCacheable) == bgKey && stillCacheable) {
+            m_BackgroundCache.insert(bgKey, new QImage(img), (int)(img.sizeInBytes() / 1024));
         }
-        m_BackgroundCache.insert(bgKey, img);
     }
 
     if (p && genObjectRects) {
@@ -1924,6 +1976,8 @@ bool PDFGenerator::reparseConfig()
     if (!pdfdoc) {
         return false;
     }
+    // Rendering hints / colors may change below: drop cached backgrounds.
+    ++m_CacheGeneration;
 
     bool somethingchanged = false;
     // load paper color

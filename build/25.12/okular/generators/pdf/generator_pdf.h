@@ -32,7 +32,9 @@
 #include <unordered_map>
 
 // ========== begin v3d ==========
+#include <QCache>
 #include <QHash>
+#include <atomic>
 #include "V3dModelManager.h"
 // ========== end v3d ==========
 
@@ -63,14 +65,19 @@ class PDFGenerator : public Okular::Generator, public Okular::ConfigInterface, p
 public:
     V3dModelManager modelManager{ document() };
 
-    // Key for the static PDF page background cache (m_BackgroundCache)
+    // Key for the PDF page background cache (m_BackgroundCache). stateSig
+    // identifies which of the page's push-button widgets are visible (the
+    // frames of an animate-package animation); generation is bumped by
+    // anything else that changes what poppler draws (layers, settings).
     struct BackgroundKey {
         int page = -1;
         int width = 0;
         int height = 0;
         int rotation = 0;
+        quint64 stateSig = 0;
+        int generation = 0;
         bool operator==(const BackgroundKey &o) const {
-            return page == o.page && width == o.width && height == o.height && rotation == o.rotation;
+            return page == o.page && width == o.width && height == o.height && rotation == o.rotation && stateSig == o.stateSig && generation == o.generation;
         }
     };
 // ========== end v3d ==========
@@ -220,17 +227,30 @@ private:
     // re-running poppler (~40 ms per frame at presentation size) and
     // composites the latest model image on top of it.
 
-    QHash<BackgroundKey, QImage> m_BackgroundCache;
+    // Byte-limited LRU (cost in KiB). Besides v3d pages it also holds the
+    // rendered states of pages whose only form fields are push buttons
+    // switched by JavaScript (animate-package frames): without it every
+    // frame change re-runs poppler on the whole page, which at 4K is far
+    // slower than the animation's frame interval, even on later loops.
+    static constexpr int BackgroundCacheMaxKiB = 6 * 1024 * 1024; // 6 GiB in KiB (QCache cost is an int)
+    QCache<BackgroundKey, QImage> m_BackgroundCache{ BackgroundCacheMaxKiB };
+    std::atomic<int> m_CacheGeneration{ 0 };
+
+    // Cache key for `request`, and whether the page's background may be
+    // cached at all (v3d models, or frame-switching push-button widgets).
+    BackgroundKey backgroundKeyFor(const Okular::PixmapRequest *request, bool &cacheable);
 // ========== end v3d ==========
 };
 
 // ========== begin v3d ==========
-inline uint qHash(const PDFGenerator::BackgroundKey &key, uint seed = 0)
+inline size_t qHash(const PDFGenerator::BackgroundKey &key, size_t seed = 0)
 {
-    uint h = qHash(key.page, seed);
+    size_t h = qHash(key.page, seed);
     h = qHash(key.width, h);
     h = qHash(key.height, h);
     h = qHash(key.rotation, h);
+    h = qHash(key.stateSig, h);
+    h = qHash(key.generation, h);
     return h;
 }
 // ========== end v3d ==========
