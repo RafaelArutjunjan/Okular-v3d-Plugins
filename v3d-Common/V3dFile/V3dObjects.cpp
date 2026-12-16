@@ -1214,6 +1214,7 @@ void V3dTriangleGroup::QueueMesh(int imageWidth, int imageHeight, triple sceneMi
         // Match Asymptote: S.notRendered() ensures upload gate fires when object comes back onscreen.
         transparentData.renderCount = 0;
         colorData.renderCount = 0;
+        materialData.renderCount = 0;
         return;
     }
 
@@ -1226,6 +1227,8 @@ void V3dTriangleGroup::QueueMesh(int imageWidth, int imageHeight, triple sceneMi
         // Fast path: already onscreen, just re-append.
         if (transparent)
             transparentData.extendColor(vertexData);
+        else if (!vertexData.materialVertices.empty())
+            materialData.extendMaterial(vertexData);
         else
             colorData.extendColor(vertexData);
         return;
@@ -1234,17 +1237,38 @@ void V3dTriangleGroup::QueueMesh(int imageWidth, int imageHeight, triple sceneMi
     // Match Asymptote Triangles::notRendered() — reset renderCount so upload gate fires.
     if (transparent)
         transparentData.renderCount = 0;
-    else
+    else {
         colorData.renderCount = 0;
+        materialData.renderCount = 0;
+    }
 
     vertexData.clear();
 
     // Match Asymptote Triangles::queue(): with per-vertex colors, store as ColorVertex
     // and check per-triangle corner alpha (transparent |= c0+c1+c2 < 3.0).
     // MaterialIndex = nC ? -1-materialIndex : 1+materialIndex.
-    int materialIdx = (nC > 0) ? -1-(int)materialIndex : 1+(int)materialIndex;
+    // Only the transparent buffer uses this GENERAL (signed, 1-based) format.
+    // The opaque colorData/materialData shaders index materials[] directly
+    // (0-based, see vertex.glsl), so the opaque buffers below use
+    // materialIndex unmodified; the final choice is made once `transparent`
+    // is known.
+    const int generalMaterialIdx = (nC > 0) ? -1-(int)materialIndex : 1+(int)materialIndex;
+    int materialIdx = generalMaterialIdx;
 
     if (nC > 0) {
+        // Check per-triangle corner alpha (Asymptote: transparent |= c0[3]+c1[3]+c2[3] < 3.0)
+        for (size_t i = 0; i < nI; ++i) {
+            std::array<unsigned int, 3> CI = colorIndices[i];
+            if (CI[0] < nC && CI[1] < nC && CI[2] < nC) {
+                float aSum = vertexColorArray[CI[0]].a + vertexColorArray[CI[1]].a +
+                             vertexColorArray[CI[2]].a;
+                if (aSum < 3.0f) { transparent = true; break; }
+            }
+        }
+        // GENERAL (signed, 1-based) index for the transparent buffer; plain
+        // 0-based index for the opaque colorData (COLOR shader).
+        materialIdx = transparent ? generalMaterialIdx : (int)materialIndex;
+
         // Per-vertex colors: use ColorVertex with actual RGBA values.
         std::vector<ColorVertex> colVertices;
         colVertices.reserve(nP);
@@ -1261,16 +1285,6 @@ void V3dTriangleGroup::QueueMesh(int imageWidth, int imageHeight, triple sceneMi
                                 vertexColorArray[i].b, vertexColorArray[i].a);
             }
             colVertices.push_back(ColorVertex{pos, norm, materialIdx, col});
-        }
-
-        // Check per-triangle corner alpha (Asymptote: transparent |= c0[3]+c1[3]+c2[3] < 3.0)
-        for (size_t i = 0; i < nI; ++i) {
-            std::array<unsigned int, 3> CI = colorIndices[i];
-            if (CI[0] < nC && CI[1] < nC && CI[2] < nC) {
-                float aSum = vertexColorArray[CI[0]].a + vertexColorArray[CI[1]].a +
-                             vertexColorArray[CI[2]].a;
-                if (aSum < 3.0f) { transparent = true; break; }
-            }
         }
 
         std::vector<unsigned int> outIndices;
@@ -1292,16 +1306,7 @@ void V3dTriangleGroup::QueueMesh(int imageWidth, int imageHeight, triple sceneMi
         else
             colorData.extendColor(colBuffer);
     } else {
-        // No per-vertex colors: use MaterialVertex.
-        std::vector<MaterialVertex> matVertices;
-        matVertices.reserve(nP);
-
-        for (size_t i = 0; i < nP; ++i) {
-            TRIPLE pos = vertexPositions[i];
-            TRIPLE norm = (i < nN) ? vertexNormalArray[i] : TRIPLE{0.0, 0.0, 1.0};
-            matVertices.push_back(MaterialVertex{pos, norm, materialIdx});
-        }
-
+        // No per-vertex colors: the material alone colors the triangles.
         std::vector<unsigned int> outIndices;
         outIndices.reserve(nI * 3);
         for (size_t i = 0; i < nI; ++i) {
@@ -1313,20 +1318,33 @@ void V3dTriangleGroup::QueueMesh(int imageWidth, int imageHeight, triple sceneMi
         }
 
         VertexBuffer buffer;
-        // Convert to ColorVertex — Asymptote Triangles::append() always uses color path.
-        std::vector<ColorVertex> colVertices;
-        colVertices.reserve(matVertices.size());
-        for (auto& mv : matVertices) {
-            colVertices.push_back(ColorVertex{mv.position, mv.normal, materialIdx, glm::vec4(0,0,0,0)});
+        buffer.indices = outIndices;
+        if (transparent) {
+            // Transparent buffer uses the GENERAL ColorVertex format (signed,
+            // 1-based material index; the color is unused for index >= 0).
+            buffer.colorVertices.reserve(nP);
+            for (size_t i = 0; i < nP; ++i) {
+                TRIPLE pos = vertexPositions[i];
+                TRIPLE norm = (i < nN) ? vertexNormalArray[i] : TRIPLE{0.0, 0.0, 1.0};
+                buffer.colorVertices.push_back(ColorVertex{pos, norm, generalMaterialIdx, glm::vec4(0,0,0,0)});
+            }
+            vertexData = buffer;
+            transparentData.extendColor(buffer);
+        } else {
+            // Opaque: MaterialVertex into materialData (MATERIAL shader,
+            // 0-based material index), as drawing any other single-material
+            // surface does. Putting zero-colored ColorVertex data in
+            // colorData instead makes the COLOR shader take the (black)
+            // vertex color as diffuse and read materials[] out of range.
+            buffer.materialVertices.reserve(nP);
+            for (size_t i = 0; i < nP; ++i) {
+                TRIPLE pos = vertexPositions[i];
+                TRIPLE norm = (i < nN) ? vertexNormalArray[i] : TRIPLE{0.0, 0.0, 1.0};
+                buffer.materialVertices.push_back(MaterialVertex{pos, norm, (int)materialIndex});
+            }
+            vertexData = buffer;
+            materialData.extendMaterial(buffer);
         }
-        VertexBuffer colBuffer;
-        colBuffer.colorVertices = std::move(colVertices);
-        colBuffer.indices = outIndices;
-        vertexData = colBuffer;
-        if (transparent)
-            transparentData.extendColor(colBuffer);
-        else
-            colorData.extendColor(colBuffer);
     }
 
     fullyOnscreen = true;
