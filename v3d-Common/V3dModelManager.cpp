@@ -1863,6 +1863,11 @@ bool V3dModelManager::pageViewRefreshing() {
     }
     if (done) {
         m_RefreshingPage = -1;
+        // Okular only schedules painting the new pixmap. Paint it now, before
+        // the next refresh deletes it: else the page would flash white.
+        if (m_PageView && m_PageView->isVisible()) {
+            m_PageView->viewport()->repaint();
+        }
     }
     return !done;
 }
