@@ -28,6 +28,7 @@
 
 class IBLEventFilter;
 class IBLPromptEvent;
+class QTimer;
 
 class EventFilter;
 class ApplicationEventFilter;
@@ -42,7 +43,9 @@ public:
 
     void AddModel(V3dModel model, size_t pageNumber);
 
-    QImage RenderModel(size_t pageNumber, size_t modelIndex, int imageWidth, int imageHeight);
+    // Render the model at imageWidth x imageHeight pixels. With a region (in
+    // pixels of that image), only this part is rendered and returned.
+    QImage RenderModel(size_t pageNumber, size_t modelIndex, int imageWidth, int imageHeight, const QRect& region = QRect());
 
     // Lock-scoped snapshot of the per-page model rectangles (normalized
     // [0,1] min/max bounds). Callers iterate the snapshot and call back
@@ -71,6 +74,11 @@ public:
     // and the model mutex.
     bool ShouldSuppressPageViewRender() const;
 
+    // While a model is dragged in the zoomed-in PageView, only the part of the
+    // page on screen needs to be rendered: returns it in pixels of the page at
+    // the given size, or the whole page. The rest follows on mouse release.
+    QRect NeededPagePart(size_t pageNumber, int width, int height) const;
+
     // Last fully rendered model image (for stale-serving), or a null image.
     QImage LastRenderedModelImage(size_t pageNumber, size_t modelIndex) const;
 
@@ -81,6 +89,10 @@ public:
     // renderer's size and force the next visible render into a full
     // recreation). Null image if the page has never been rendered.
     QImage CachedModelImage(size_t pageNumber, size_t modelIndex, int width, int height) const;
+
+    // Whether the image above shows an old state of the model, because only
+    // parts of the model were rendered since.
+    bool CachedModelImageOutdated(size_t pageNumber, size_t modelIndex) const;
 
     void SetDocument(const Okular::Document* document);
 
@@ -217,7 +229,14 @@ private:
     std::chrono::duration<double> m_MinTimeBetweenRefreshes{ 1.0 / 60.0 }; // In Seconds
     std::chrono::time_point<std::chrono::system_clock> m_LastPixmapRefreshTime;
 
+    // Refresh the page for the current state of its models. While the PageView
+    // still waits for its last refresh this is postponed until that one is
+    // shown: a new request would cancel it, and when rendering takes longer
+    // than the time between two mouse events nothing would ever be shown.
     void requestPixmapRefresh(size_t pageNumber);
+    void refreshWhenIdle();
+    bool pageViewRefreshing();
+    QRectF visiblePagePart(size_t pageNumber) const;
     void refreshPixmap(size_t pageNumber);
 
     // Resolve an IBL environment map name to a full filesystem path.
@@ -241,12 +260,32 @@ private:
     std::vector<std::vector<V3dModel>> m_Models;
     std::vector<std::vector<QImage>> m_ModelImages;
 
+    // The last rendered part of a model (see the region of RenderModel).
+    struct ModelPart {
+        QImage image;
+        QSize modelSize;             // Size of the whole model image
+        QRect region;                // Part of it that was rendered last
+        bool fullOutdated{ false };  // m_ModelImages shows an older state
+    };
+    std::vector<std::vector<ModelPart>> m_ModelParts;
+
     std::unique_ptr<HeadlessRenderer> m_HeadlessRenderer;
     // ensureHeadlessRenderer() probed the shader paths and found no complete
     // set: rendering is disabled for this document and it must not re-probe.
     bool m_HeadlessRendererMissing{ false };
 
     bool m_Dragging{ false };
+
+    // Main thread only: the last refresh of the PageView and the one waiting
+    // for it, see requestPixmapRefresh().
+    int m_RefreshingPage{ -1 };
+    int m_WaitingPage{ -1 };
+    QTimer* m_WaitingTimer{ nullptr };
+
+    // The part of the page on screen while a model is dragged in the PageView
+    // (guarded by m_ModelsMutex), else m_DraggedPage is -1.
+    int m_DraggedPage{ -1 };
+    QRectF m_DraggedPagePart;
 
     glm::ivec2 m_MousePosition{ 0, 0 };
     glm::ivec2 m_LastMousePosition{ 0, 0 };

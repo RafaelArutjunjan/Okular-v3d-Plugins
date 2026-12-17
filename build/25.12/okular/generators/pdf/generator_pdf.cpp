@@ -792,6 +792,7 @@ Okular::Document::OpenResult PDFGenerator::init(QList<Okular::Page *> &pagesVect
     {
         QMutexLocker cacheLocker(&m_CacheMutex);
         m_BackgroundCache.clear();
+        m_TileBackground = {};
         m_PrewarmScheduled.clear();
     }
     m_LastPageImage = {};
@@ -1382,16 +1383,23 @@ void PDFGenerator::renderV3dModels(QImage &img, Okular::PixmapRequest *request)
 
                 modelManager.CacheRequest(request);
 
-                QImage image = isPreload
-                    ? modelManager.CachedModelImage(pageNumber, i, imageWidth, imageHeight)
-                    : modelManager.RenderModel(pageNumber, i, imageWidth, imageHeight);
+                if (request->isTile()) {
+                    // Zoomed in: render only the part of the model in this tile.
+                    const QRect tile = request->normalizedRect().geometry(request->width(), request->height());
+                    const QRect visible = tile.intersected(QRect(xMin, yMin, imageWidth, imageHeight))
+                                              .intersected(modelManager.NeededPagePart(pageNumber, request->width(), request->height()));
+                    if (!visible.isEmpty()) {
+                        const QImage image = modelManager.RenderModel(pageNumber, i, imageWidth, imageHeight, visible.translated(-xMin, -yMin));
+                        QPainter painter{ &img };
+                        painter.drawImage(visible.topLeft() - tile.topLeft(), image);
+                    }
+                } else {
+                    const QImage image = isPreload && !modelManager.CachedModelImageOutdated(pageNumber, i)
+                        ? modelManager.CachedModelImage(pageNumber, i, imageWidth, imageHeight)
+                        : modelManager.RenderModel(pageNumber, i, imageWidth, imageHeight);
 
-                if (!image.isNull()) {
-                    QPainter painter{ &img };
-
-                    if (request->isTile()) {
-                        painter.drawImage(xMin - request->normalizedRect().left * request->width(), yMin - request->normalizedRect().top * request->height(), image);
-                    } else {
+                    if (!image.isNull()) {
+                        QPainter painter{ &img };
                         painter.drawImage(xMin, yMin, image);
                     }
                 }
@@ -1423,10 +1431,13 @@ PDFGenerator::BackgroundKey PDFGenerator::backgroundKeyFor(const Okular::PixmapR
 
     cacheable = false;
     if (request->isTile()) {
-        return key;
+        key.tile = request->normalizedRect().geometry(request->width(), request->height());
     }
     if (!modelManager.ModelBoundsSnapshot((size_t)page->number()).empty()) {
         cacheable = true;
+        return key;
+    }
+    if (request->isTile()) {
         return key;
     }
 
@@ -1465,6 +1476,9 @@ quint64 PDFGenerator::visibilitySignature(const QList<bool> &visible)
 QImage PDFGenerator::cacheLookup(const BackgroundKey &key)
 {
     QMutexLocker locker(&m_CacheMutex);
+    if (!key.tile.isNull()) {
+        return m_TileBackground.key == key ? m_TileBackground.image : QImage();
+    }
     const QImage *hit = m_BackgroundCache.object(key);
     return hit != nullptr ? *hit : QImage();
 }
@@ -1472,6 +1486,10 @@ QImage PDFGenerator::cacheLookup(const BackgroundKey &key)
 void PDFGenerator::cacheStore(const BackgroundKey &key, const QImage &image)
 {
     QMutexLocker locker(&m_CacheMutex);
+    if (!key.tile.isNull()) {
+        m_TileBackground = { key, image };
+        return;
+    }
     m_BackgroundCache.insert(key, new QImage(image), (int)(image.sizeInBytes() / 1024));
 }
 

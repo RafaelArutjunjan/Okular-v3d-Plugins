@@ -80,8 +80,9 @@ public:
         int rotation = 0;
         quint64 stateSig = 0;
         int generation = 0;
+        QRect tile; // the part of the page when zoomed in, else null
         bool operator==(const BackgroundKey &o) const {
-            return page == o.page && width == o.width && height == o.height && rotation == o.rotation && stateSig == o.stateSig && generation == o.generation;
+            return page == o.page && width == o.width && height == o.height && rotation == o.rotation && stateSig == o.stateSig && generation == o.generation && tile == o.tile;
         }
     };
 // ========== end v3d ==========
@@ -238,6 +239,14 @@ private:
     // slower than the animation's frame interval, even on later loops.
     static constexpr int BackgroundCacheMaxKiB = 6 * 1024 * 1024; // 6 GiB in KiB (QCache cost is an int)
     QCache<BackgroundKey, QImage> m_BackgroundCache{ BackgroundCacheMaxKiB };
+
+    // When zoomed in, only the last background is kept: that is enough for
+    // rotating a model, while every scroll position has a different one.
+    struct TileBackground {
+        BackgroundKey key;
+        QImage image;
+    };
+    TileBackground m_TileBackground;
     std::atomic<int> m_CacheGeneration{ 0 };
 
     // Cache key for `request`, and whether the page's background may be

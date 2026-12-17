@@ -25,7 +25,9 @@ public:
 
     V3dHeaderInfo headerInfo;
 
-    void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode);
+    // camp::projViewMat may cover only a part of the image; fullProjViewMat
+    // always covers the whole image.
+    void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode, const glm::dmat4& fullProjViewMat);
 
 
 private:

@@ -17,6 +17,7 @@
 struct V3dMaterial;
 namespace camp { extern const std::vector<V3dMaterial>* materials; }
 namespace camp { extern double pixelsPerBp; }
+namespace camp { extern glm::dmat4 projViewMat; }
 
 // Billboard transform: rotate vertex positions around a center point using the
 // normal matrix (inverse-transpose of view rotation) so that billboard objects
@@ -520,7 +521,7 @@ void V3dFile::load(xdr::ixstream& xdrFile, int64_t totalBytes) {
     xdrFile.close();
 }
 
-void V3dFile::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) {
+void V3dFile::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode, const glm::dmat4& fullProjViewMat) {
     // Set global materials pointer so V3dObject::QueueMesh can check material alpha.
     // Matches Asymptote: drawBezierPatch::render() reads diffuse.A from the current
     // material to set transparent = (diffuse.A < 1.0).
@@ -534,11 +535,19 @@ void V3dFile::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, t
         ? imageWidth / (double)headerInfo.canvasWidth
         : 1.0;
 
+    const glm::dmat4 renderProjViewMat = camp::projViewMat;
+
     for (auto& object : objects) {
         // Record buffer sizes before this object adds its vertices.
         size_t matBefore = materialData.materialVertices.size();
         size_t colBefore = colorData.colorVertices.size();
         size_t lineBefore = lineData.materialVertices.size();
+
+        // Objects outside the view are culled before the billboard transform
+        // below moves them, so cull those only against the whole image and not
+        // against the part of it that is being rendered.
+        const bool billboard = object->centerIndex > 0 && object->centerIndex <= centers.size();
+        camp::projViewMat = billboard ? fullProjViewMat : renderProjViewMat;
 
         object->QueueMesh(imageWidth, imageHeight, sceneMinBound, sceneMaxBound, remesh, orthographic, drawMode);
 
@@ -565,5 +574,7 @@ void V3dFile::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, t
             }
         }
     }
+
+    camp::projViewMat = renderProjViewMat;
 }
 

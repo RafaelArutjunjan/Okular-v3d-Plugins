@@ -294,7 +294,13 @@ public:
 	bool hostReadableDestinationImageInitalized{ false };
 	void* hostReadableDestinationImageMapped;
 
+	// Intermediate image for averaging down on the GPU (see recordCopyToHost).
+	VkImage downsampleImage{ VK_NULL_HANDLE };
+	VkDeviceMemory downsampleImageMemory{ VK_NULL_HANDLE };
+	int downsampleFactor{ 1 };
+
 	glm::ivec2 currentTargetSize{ 0, 0 };
+	glm::ivec2 renderSize{ 0, 0 };  // Part of the target used by the current frame
 	bool initialized{ false };
 	bool initFailed{ false };  // True when Vulkan device creation failed (e.g., bad OKULAR_V3D_DEVICE)
 	// True once createInstance() enabled the validation layers (created the
@@ -549,8 +555,9 @@ private:
 	void endAndSubmitTransfers();
 	void refreshBuffers(size_t indexCount, size_t lightCount);
 	bool readFeedback();  // Matches vkrender.cc resizeFragmentBuffer(): returns false on OOM
-	void recordCopyToHost(VkCommandBuffer cmd, glm::ivec2 targetSize, bool useResolve);
-	unsigned char* copyToHost(glm::ivec2 targetSize, VkSubresourceLayout* imageSubresourceLayout, bool useResolve = false);
+	void recordCopyToHost(VkCommandBuffer cmd, int downsample, bool useResolve);
+	void setRenderArea(VkCommandBuffer cmd);
+	unsigned char* copyToHost(VkSubresourceLayout* imageSubresourceLayout);
 
 	void createHostReadableDestinationImage(glm::ivec2 size);
 	void destroyHostReadableDestinationImage();
@@ -620,6 +627,10 @@ private:
 	bool safeWaitTimelineSemaphore(uint64_t value, const char* context);
 
 public:
+	int maxTargetSize() const { return (int)std::min(maxFramebufferWidth, maxFramebufferHeight); }
+
+	// Returns the image averaged down by the factor downsample (1, 2 or 4),
+	// which must divide targetSize.
 	unsigned char* render(
 		glm::ivec2 targetSize,
 		VkSubresourceLayout* imageSubresourceLayout,
@@ -634,7 +645,8 @@ public:
 		bool useIBL = false,
 		const std::string& iblPath = "",
 		DrawMode drawMode = DRAWMODE_NORMAL,
-		bool remesh = true
+		bool remesh = true,
+		int downsample = 1
 	);
 
 	uint32_t getMemoryTypeIndex(uint32_t typeBits, VkMemoryPropertyFlags properties);

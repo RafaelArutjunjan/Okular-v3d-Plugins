@@ -326,27 +326,35 @@ void V3dModelManager::AddModel(V3dModel model, size_t pageNumber) {
         m_ModelImages.resize(pageNumber + 1);
     }
     m_ModelImages[pageNumber].push_back(QImage{ });
+    m_ModelParts.resize(m_ModelImages.size());
+    m_ModelParts[pageNumber].emplace_back();
 }
 
 // Supersampling factor: models are rendered with this many times more pixels in
-// each direction and averaged down, which smooths all edges. Set with
-// OKULAR_V3D_SUPERSAMPLE (1 turns it off). Reduced for large images, to limit
-// memory use and stay within the framebuffer size of the device.
-static int supersampling(int width, int height) {
+// each direction and averaged down on the GPU, which smooths all edges. Set with
+// OKULAR_V3D_SUPERSAMPLE to 1 (off), 2 (default) or 4. Reduced for large images,
+// to limit memory use and stay within the framebuffer size of the device.
+static int supersampling(int width, int height, int maxSize) {
     static const int requested = [] {
         const char* env = std::getenv("OKULAR_V3D_SUPERSAMPLE");
-        return env ? std::clamp(std::atoi(env), 1, 4) : 2;
+        const int value = env ? std::atoi(env) : 2;
+        return value >= 4 ? 4 : value >= 2 ? 2 : 1;
     }();
     const double maxPixels = 64e6;
     int factor = requested;
-    while (factor > 1 && (factor * (double)std::max(width, height) > 16384.0 ||
+    while (factor > 1 && (factor * (double)std::max(width, height) > maxSize ||
                           (double)factor * factor * width * height > maxPixels))
-        --factor;
+        factor /= 2;
     return factor;
 }
 
-QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int imageWidth, int imageHeight) {
+QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int imageWidth, int imageHeight, const QRect& requestedRegion) {
     QMutexLocker locker(&m_ModelsMutex);
+
+    const QRect fullRegion{ 0, 0, imageWidth, imageHeight };
+    const QRect region = requestedRegion.isNull() ? fullRegion : requestedRegion.intersected(fullRegion);
+    const bool partial = region != fullRegion;
+    const int outputWidth = region.width(), outputHeight = region.height();
 
     // AddModel (which always precedes any render for a document) has already
     // created the renderer; this is only reached if that invariant ever
@@ -356,16 +364,16 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
     // If the shaders were missing (or renderer init failed), rendering is disabled.
     if (!m_HeadlessRenderer) {
         LOG("[v3d] RenderModel: EXIT - no HeadlessRenderer (shaders missing)\n");
-        QImage image{ imageWidth, imageHeight, QImage::Format_ARGB32 };
+        QImage image{ outputWidth, outputHeight, QImage::Format_ARGB32 };
         image.fill(Qt::black);
         return image;
     }
 
     // Guard against zero/negative dimensions (tiny models, small requests) which
     // produce NaN projection matrices or invalid Vulkan extents.
-    if (imageWidth <= 0 || imageHeight <= 0) {
+    if (imageWidth <= 0 || imageHeight <= 0 || region.isEmpty()) {
         LOG("[v3d] RenderModel: EXIT - zero/negative dimensions\n");
-        QImage image{ std::max(imageWidth, 1), std::max(imageHeight, 1), QImage::Format_ARGB32 };
+        QImage image{ std::max(outputWidth, 1), std::max(outputHeight, 1), QImage::Format_ARGB32 };
         image.fill(Qt::black);
         return image;
     }
@@ -410,10 +418,16 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
         }
     }
 
-    if (!m_Models[pageNumber][modelIndex].m_HasChanged &&
-        m_ModelImages[pageNumber][modelIndex].width() == imageWidth &&
-        m_ModelImages[pageNumber][modelIndex].height() == imageHeight) {
-        return m_ModelImages[pageNumber][modelIndex];
+    const bool hasChanged = m_Models[pageNumber][modelIndex].m_HasChanged;
+    QImage& fullImage = m_ModelImages[pageNumber][modelIndex];
+    ModelPart& part = m_ModelParts[pageNumber][modelIndex];
+    if (!hasChanged) {
+        if (!part.fullOutdated && fullImage.size() == fullRegion.size()) {
+            return partial ? fullImage.copy(region) : fullImage;
+        }
+        if (partial && !part.image.isNull() && part.modelSize == fullRegion.size() && part.region == region) {
+            return part.image;
+        }
     }
 
     // Projection
@@ -428,7 +442,7 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
         LOG("[v3d] RenderModel: EXIT - zero canvas size (cachedRequestSize=%dx%d)\n",
             m_CachedRequestSizes.size() > pageNumber ? m_CachedRequestSizes[pageNumber].size.x : 0,
             m_CachedRequestSizes.size() > pageNumber ? m_CachedRequestSizes[pageNumber].size.y : 0);
-        QImage image{ imageWidth, imageHeight, QImage::Format_ARGB32 };
+        QImage image{ outputWidth, outputHeight, QImage::Format_ARGB32 };
         image.fill(Qt::black);
         return image;
     }
@@ -465,7 +479,25 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
     std::lock_guard<std::mutex> renderGlobalsLock{ v3dRenderGlobalsMutex };
 
     // Match vkrender.cc: projViewMat = projMat * viewMat
-    projViewMat = m_Models[pageNumber][modelIndex].projMat * m_Models[pageNumber][modelIndex].viewMat;
+    const glm::dmat4 fullProjViewMat = m_Models[pageNumber][modelIndex].projMat * m_Models[pageNumber][modelIndex].viewMat;
+
+    // Stretch the rendered region to the whole viewport (after the projection,
+    // x and y range from -1 to 1, with y pointing up). This also culls
+    // everything outside of the region.
+    glm::dmat4 projMat = m_Models[pageNumber][modelIndex].projMat;
+    if (partial) {
+        const double scaleX = (double)imageWidth / outputWidth;
+        const double scaleY = (double)imageHeight / outputHeight;
+        const double centerX = (2.0 * region.x() + outputWidth) / imageWidth - 1.0;
+        const double centerY = 1.0 - (2.0 * region.y() + outputHeight) / imageHeight;
+        glm::dmat4 crop{ 1.0 };
+        crop[0][0] = scaleX;
+        crop[1][1] = scaleY;
+        crop[3][0] = -scaleX * centerX;
+        crop[3][1] = -scaleY * centerY;
+        projMat = crop * projMat;
+    }
+    projViewMat = projMat * m_Models[pageNumber][modelIndex].viewMat;
 
     normMat = glm::dmat3{ glm::inverse(m_Models[pageNumber][modelIndex].viewMat) };
 
@@ -499,14 +531,16 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
     // drop a transparent surface until the user forces a remesh (e.g. presses 'h').
     // Forcing remesh on a size change mirrors the reference, where any resize/zoom
     // sets remesh=true so all figures rebuild their persistent state.
-    const QImage& cachedImage = m_ModelImages[pageNumber][modelIndex];
-    if (cachedImage.width() != imageWidth || cachedImage.height() != imageHeight) {
+    // The same holds for a different region.
+    if (part.modelSize != fullRegion.size() || part.region != region) {
         m_Models[pageNumber][modelIndex].remesh = true;
     }
+    part.modelSize = fullRegion.size();
+    part.region = region;
 
-    // From here on, imageWidth and imageHeight are the supersampled size.
-    const int outputWidth = imageWidth, outputHeight = imageHeight;
-    const int supersample = supersampling(imageWidth, imageHeight);
+    // From here on, imageWidth and imageHeight are the supersampled size of the
+    // whole image, which sets how finely curved surfaces are divided.
+    const int supersample = supersampling(outputWidth, outputHeight, m_HeadlessRenderer->maxTargetSize());
     imageWidth *= supersample;
     imageHeight *= supersample;
 
@@ -526,7 +560,7 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
     // geometry is not re-uploaded. Forcing remesh=true on a page/image switch (above)
     // makes every object re-queue -> notRendered() -> full re-upload, matching the
     // single-scene reference where remesh drives the same behavior.
-    m_Models[pageNumber][modelIndex].file->QueueMesh(imageWidth, imageHeight, sceneMinBound, sceneMaxBound, m_Models[pageNumber][modelIndex].remesh, orthographic, m_Models[pageNumber][modelIndex].drawMode);
+    m_Models[pageNumber][modelIndex].file->QueueMesh(imageWidth, imageHeight, sceneMinBound, sceneMaxBound, m_Models[pageNumber][modelIndex].remesh, orthographic, m_Models[pageNumber][modelIndex].drawMode, fullProjViewMat);
 
     // Check if any VertexBuffer has data to render (vkrender.cc: drawBuffer skips empty).
     bool hasRenderableData = !materialData.indices.empty() || !colorData.indices.empty() || !lineData.indices.empty() || !transparentData.indices.empty() || !pointData.indices.empty();
@@ -572,10 +606,10 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
     }
 
     unsigned char* imageData = m_HeadlessRenderer->render(
-        glm::ivec2{ imageWidth, imageHeight },
+        glm::ivec2{ outputWidth * supersample, outputHeight * supersample },
         &imageSubresourceLayout,
         m_Models[pageNumber][modelIndex].viewMat,
-        m_Models[pageNumber][modelIndex].projMat,
+        projMat,
         m_Models[pageNumber][modelIndex].normMat,
         m_Models[pageNumber][modelIndex].file->materials,
         m_Models[pageNumber][modelIndex].file->headerInfo.lights,
@@ -585,55 +619,38 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
         useIBL,
         iblPath,
         m_Models[pageNumber][modelIndex].drawMode,
-        m_Models[pageNumber][modelIndex].remesh
+        m_Models[pageNumber][modelIndex].remesh,
+        supersample
     );
 
     if (!imageData) {
         LOG("[v3d] RenderModel: EXIT - HeadlessRenderer::render returned nullptr\n");
+        // The renderer starts over: upload the geometry again next time.
+        m_Models[pageNumber][modelIndex].remesh = true;
         QImage image{ outputWidth, outputHeight, QImage::Format_ARGB32 };
         image.fill(Qt::black);
         return image;
     }
 
-    unsigned char* imgDataTmp = imageData;
-
     // renderheadless.cpp clamps targetSize to maxFramebufferWidth/Height.
     // Derive the actual (clamped) dimensions from the subresource layout,
-    // capped at the requested size. Both the row copy below and the QImage
-    // built from it use these, so the deep copy never reads past the end of
-    // vectorData when a request exceeds the device framebuffer clamp.
-    int32_t actualWidth = std::min((int32_t)(imageSubresourceLayout.rowPitch / 4), imageWidth);
-    int32_t actualHeight = std::min((int32_t)(imageSubresourceLayout.size / imageSubresourceLayout.rowPitch), imageHeight);
-
-    std::vector<unsigned char> vectorData;
-    vectorData.reserve((size_t)actualWidth * actualHeight * 4);
-
-    for (int32_t y = 0; y < actualHeight; y++) {
-        unsigned int *row = (unsigned int*)imgDataTmp;
-        size_t rowBytes = (size_t)actualWidth * 4;
-
-        vectorData.resize(vectorData.size() + rowBytes);
-        std::memcpy(vectorData.data() + vectorData.size() - rowBytes, (unsigned char*)row, rowBytes);
-
-        imgDataTmp += imageSubresourceLayout.rowPitch;
-    }
-
-    delete[] imageData;
+    // capped at the requested size, so the copy below never reads past the
+    // end of imageData when a request exceeds the device framebuffer clamp.
+    int32_t actualWidth = std::min((int32_t)(imageSubresourceLayout.rowPitch / 4), outputWidth);
+    int32_t actualHeight = std::min((int32_t)(imageSubresourceLayout.size / imageSubresourceLayout.rowPitch), outputHeight);
 
     // Vulkan outputs BGRA bytes (VK_FORMAT_B8G8R8A8_UNORM).
     // On little-endian x86, QImage::Format_ARGB32 stores bytes as B,G,R,A --
     // so the byte order matches directly. No swap needed.
-    QImage image{ vectorData.data(), actualWidth, actualHeight, QImage::Format_ARGB32 };
-    image = image.copy();  // Deep copy so we don't alias vectorData's buffer
+    QImage image = QImage{ imageData, actualWidth, actualHeight, (qsizetype)imageSubresourceLayout.rowPitch, QImage::Format_ARGB32 }.copy();
+    delete[] imageData;
 
     // Convert to RGB32 (no alpha channel) so Qt/Okular draws the pixels
     // directly without any compositing over its paperColor background.
     // The A-buffer blend shader already composited all transparent fragments
     // against the v3d background color, so the final pixel colors are correct
     // and no further alpha blending is needed.
-    image = image.convertToFormat(QImage::Format_RGB32);
-    if (supersample > 1)
-        image = image.scaled(outputWidth, outputHeight, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    image = std::move(image).convertToFormat(QImage::Format_RGB32);
 
     // Prevent Qt/Okular from applying sRGB gamma correction on display.
     // The shader handles color space (OUTPUT_AS_SRGB when srgb=true).
@@ -645,7 +662,14 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
     // So scene +Y naturally appears at the top.
 
     m_Models[pageNumber][modelIndex].m_HasChanged = false;
-    m_ModelImages[pageNumber][modelIndex] = image;
+    if (partial) {
+        part.image = image;
+        part.fullOutdated = part.fullOutdated || hasChanged;
+    } else {
+        fullImage = image;
+        part.image = QImage();
+        part.fullOutdated = false;
+    }
 
     return image;
 }
@@ -685,6 +709,13 @@ QImage V3dModelManager::LastRenderedModelImage(size_t pageNumber, size_t modelIn
     }
     // Implicitly shared copy (no pixel data duplication).
     return m_ModelImages[pageNumber][modelIndex];
+}
+
+bool V3dModelManager::CachedModelImageOutdated(size_t pageNumber, size_t modelIndex) const {
+    QMutexLocker locker(&m_ModelsMutex);
+
+    return pageNumber < m_ModelParts.size() && modelIndex < m_ModelParts[pageNumber].size() &&
+           m_ModelParts[pageNumber][modelIndex].fullOutdated;
 }
 
 QImage V3dModelManager::CachedModelImage(size_t pageNumber, size_t modelIndex, int width, int height) const {
@@ -729,6 +760,7 @@ void V3dModelManager::Clear() {
     // Per-document content and caches (all guarded by m_ModelsMutex).
     m_Models.clear();
     m_ModelImages.clear();
+    m_ModelParts.clear();
     m_Pages.clear();
     m_CachedRequestSizes.clear();
     m_ModelsWithMissingIBL.clear();
@@ -738,6 +770,9 @@ void V3dModelManager::Clear() {
     // the main thread (from SetDocument), so these main-thread-only fields are
     // safe to reset here; m_PendingRebindPosted is guarded by m_ModelsMutex.
     m_Dragging = false;
+    m_DraggedPage = -1;
+    m_RefreshingPage = -1;
+    m_WaitingPage = -1;
     m_ActiveModel = nullptr;
     m_ActiveModelPage = -1;
     m_LastEventSource = nullptr;
@@ -906,9 +941,17 @@ bool V3dModelManager::mouseButtonReleaseEvent(QMouseEvent* event) {
         return false;
     }
 
+    const int draggedPage = m_DraggedPage;
+
     m_Dragging = false;
     m_ActiveModel = nullptr;
     m_ActiveModelPage = -1;
+
+    // Zoomed in, the drag only rendered what is on screen: now render the rest
+    // of the page part that Okular keeps, for scrolling.
+    if (draggedPage >= 0) {
+        requestPixmapRefresh((size_t)draggedPage);
+    }
 
     // End of a gesture: stop suppressing PageView renders (if a presentation
     // drag was in progress). No catch-up refresh here: the frozen window keeps
@@ -1740,14 +1783,113 @@ bool V3dModelManager::keyEventInOwnWindow(QObject* object) const {
 }
 
 void V3dModelManager::requestPixmapRefresh(size_t pageNumber) {
+    const bool inPresentation = m_LastEventSource != nullptr && m_LastEventSource->inherits("PresentationWidget");
+
+    // Only a drag in the PageView can be limited to what is on screen there.
+    const QRectF visiblePart = m_Dragging && !inPresentation && m_PresentationWidget == nullptr
+        ? visiblePagePart(pageNumber) : QRectF();
+    {
+        QMutexLocker locker(&m_ModelsMutex);
+        m_DraggedPage = visiblePart.isEmpty() ? -1 : (int)pageNumber;
+        m_DraggedPagePart = visiblePart;
+    }
+
     auto elapsedTime = std::chrono::system_clock::now() - m_LastPixmapRefreshTime;
 
     auto elapsedTimeSeconds = std::chrono::duration_cast<std::chrono::duration<double>>(elapsedTime);
 
-    if (elapsedTimeSeconds > m_MinTimeBetweenRefreshes) {
-        refreshPixmap(pageNumber);
-        m_LastPixmapRefreshTime = std::chrono::system_clock::now();
+    if (inPresentation) {
+        if (elapsedTimeSeconds > m_MinTimeBetweenRefreshes) {
+            refreshPixmap(pageNumber);
+            m_LastPixmapRefreshTime = std::chrono::system_clock::now();
+        }
+        return;
     }
+
+    if (elapsedTimeSeconds > m_MinTimeBetweenRefreshes && !pageViewRefreshing()) {
+        m_WaitingPage = -1;
+        m_RefreshingPage = (int)pageNumber;
+        m_LastPixmapRefreshTime = std::chrono::system_clock::now();
+        refreshPixmap(pageNumber);
+        return;
+    }
+
+    m_WaitingPage = (int)pageNumber;
+    if (!m_WaitingTimer) {
+        m_WaitingTimer = new QTimer(&m_FilterParent);
+        m_WaitingTimer->setInterval(4);
+        QObject::connect(m_WaitingTimer, &QTimer::timeout, [this]() { refreshWhenIdle(); });
+    }
+    m_WaitingTimer->start();
+}
+
+void V3dModelManager::refreshWhenIdle() {
+    if (m_WaitingPage < 0 || m_Destroying) {
+        m_WaitingTimer->stop();
+        return;
+    }
+    if (pageViewRefreshing()) {
+        return;
+    }
+    m_WaitingTimer->stop();
+    requestPixmapRefresh((size_t)m_WaitingPage);
+}
+
+// Whether the PageView still waits for the pixmap of the last refresh, which
+// deleted the previous one. Gives up after a while, in case the request was
+// dropped, e.g. because the page was scrolled out of view.
+bool V3dModelManager::pageViewRefreshing() {
+    if (m_RefreshingPage < 0) {
+        return false;
+    }
+    const QRectF part = visiblePagePart((size_t)m_RefreshingPage);
+    const bool expired = std::chrono::system_clock::now() - m_LastPixmapRefreshTime > std::chrono::seconds(3);
+
+    bool done = expired || part.isEmpty();
+    // The mutex is held while a model is rendered: do not wait for that here.
+    if (!done && m_ModelsMutex.tryLock()) {
+        const size_t pageNumber = (size_t)m_RefreshingPage;
+        if (m_PageViewObserver == nullptr || pageNumber >= m_Pages.size() || !m_Pages[pageNumber]) {
+            done = true;
+        } else {
+            // Without a size, a page that is zoomed in never matches.
+            EnsureCachedRequestSize(pageNumber);
+            const glm::ivec2 size = m_CachedRequestSizes[pageNumber].size;
+            const Okular::NormalizedRect rect(part.left(), part.top(), part.right(), part.bottom());
+            done = m_Pages[pageNumber]->hasPixmap(m_PageViewObserver) ||
+                   m_Pages[pageNumber]->hasPixmap(m_PageViewObserver, size.x, size.y, rect);
+        }
+        m_ModelsMutex.unlock();
+    }
+    if (done) {
+        m_RefreshingPage = -1;
+    }
+    return !done;
+}
+
+// The part of the page on screen in the PageView, from 0 to 1 in each direction.
+QRectF V3dModelManager::visiblePagePart(size_t pageNumber) const {
+    if (!m_Document || !m_PageView || !m_PageView->isVisible()) {
+        return QRectF();
+    }
+    for (const Okular::VisiblePageRect* visible : m_Document->visiblePageRects()) {
+        if (visible->pageNumber == (int)pageNumber) {
+            return QRectF(QPointF(visible->rect.left, visible->rect.top), QPointF(visible->rect.right, visible->rect.bottom));
+        }
+    }
+    return QRectF();
+}
+
+QRect V3dModelManager::NeededPagePart(size_t pageNumber, int width, int height) const {
+    QMutexLocker locker(&m_ModelsMutex);
+
+    const QRect page{ 0, 0, width, height };
+    if (m_DraggedPage != (int)pageNumber) {
+        return page;
+    }
+    const QRectF part{ m_DraggedPagePart.x() * width, m_DraggedPagePart.y() * height,
+                       m_DraggedPagePart.width() * width, m_DraggedPagePart.height() * height };
+    return part.toAlignedRect().adjusted(-2, -2, 2, 2).intersected(page);
 }
 
 void V3dModelManager::refreshPixmap(size_t pageNumber) {

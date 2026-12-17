@@ -213,6 +213,13 @@ void HeadlessRenderer::createGraphicsPipeline(const PipelineConfig& config,
 	viewportState.scissorCount = 1;
 	viewportState.pScissors = &scissor;
 
+	// The viewport and scissor are set when drawing (see setRenderArea).
+	const VkDynamicState dynamicStates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo dynamicState{};
+	dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+	dynamicState.dynamicStateCount = 2;
+	dynamicState.pDynamicStates = dynamicStates;
+
 	// --- Depth stencil state: determined by render pass type ---
 	VkPipelineDepthStencilStateCreateInfo depthStencilState;
 	if (config.renderPass == this->countRenderPass) {
@@ -236,6 +243,7 @@ void HeadlessRenderer::createGraphicsPipeline(const PipelineConfig& config,
 	pipelineCreateInfo.pColorBlendState = &colorBlendState;
 	pipelineCreateInfo.pMultisampleState = &multisampleState;
 	pipelineCreateInfo.pViewportState = &viewportState;
+	pipelineCreateInfo.pDynamicState = &dynamicState;
 	pipelineCreateInfo.pDepthStencilState = &depthStencilState;
 	pipelineCreateInfo.stageCount = 2;
 	pipelineCreateInfo.pStages = stages;
@@ -1826,6 +1834,13 @@ void HeadlessRenderer::createBlendPipeline(int targetWidth, int targetHeight) {
 	viewportState.scissorCount = 1;
 	viewportState.pScissors = &scissor;
 
+	// The viewport and scissor are set when drawing (see setRenderArea).
+	const VkDynamicState dynamicStates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo dynamicState{};
+	dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+	dynamicState.dynamicStateCount = 2;
+	dynamicState.pDynamicStates = dynamicStates;
+
 	VkPipelineMultisampleStateCreateInfo multisampleState =
 		vks::initializers::pipelineMultisampleStateCreateInfo(VK_SAMPLE_COUNT_1_BIT);
 
@@ -1842,6 +1857,7 @@ void HeadlessRenderer::createBlendPipeline(int targetWidth, int targetHeight) {
 	pipelineCreateInfo.pColorBlendState = &colorBlendState;
 	pipelineCreateInfo.pMultisampleState = &multisampleState;
 	pipelineCreateInfo.pViewportState = &viewportState;
+	pipelineCreateInfo.pDynamicState = &dynamicState;
 	pipelineCreateInfo.pDepthStencilState = &depthStencilState;
 	pipelineCreateInfo.stageCount = static_cast<uint32_t>(shaderStages.size());
 	pipelineCreateInfo.pStages = shaderStages.data();
@@ -2207,6 +2223,14 @@ void HeadlessRenderer::createColorPipeline(DrawMode drawMode, int targetWidth, i
 	};
 	createGraphicsPipeline<ColorVertex>(cfg, targetWidth, targetHeight, &colorPipeline);
 }
+// Restrict drawing to the part of the render target used by this frame.
+void HeadlessRenderer::setRenderArea(VkCommandBuffer cmd) {
+	const VkViewport viewport = { 0.0f, (float)renderSize.y, (float)renderSize.x, -(float)renderSize.y, 0.0f, 1.0f };
+	const VkRect2D scissor = { { 0, 0 }, { (uint32_t)renderSize.x, (uint32_t)renderSize.y } };
+	vkCmdSetViewport(cmd, 0, 1, &viewport);
+	vkCmdSetScissor(cmd, 0, 1, &scissor);
+}
+
 void HeadlessRenderer::recordCountCommandBuffer(size_t /*indexCount*/, size_t lightCount) {
 	// Reset persistent command buffer (matches vkrender.cc: object.frameObjects[currentFrame].countCommandBuffer->reset()).
 	VK_CHECK_RESULT(vkResetCommandBuffer(frameObjects[currentFrame].countCommandBuffer, 0));
@@ -2217,14 +2241,15 @@ void HeadlessRenderer::recordCountCommandBuffer(size_t /*indexCount*/, size_t li
 	// Begin count render pass (no clear values, no framebuffer)
 	VkRenderPassBeginInfo renderPassBeginInfo = {};
 	renderPassBeginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-	renderPassBeginInfo.renderArea.extent.width = currentTargetSize.x;
-	renderPassBeginInfo.renderArea.extent.height = currentTargetSize.y;
+	renderPassBeginInfo.renderArea.extent.width = renderSize.x;
+	renderPassBeginInfo.renderArea.extent.height = renderSize.y;
 	renderPassBeginInfo.clearValueCount = 0;
 	renderPassBeginInfo.pClearValues = nullptr;
 	renderPassBeginInfo.renderPass = countRenderPass;
 	renderPassBeginInfo.framebuffer = countFramebuffer;
 
 	vkCmdBeginRenderPass(frameObjects[currentFrame].countCommandBuffer, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+	setRenderArea(frameObjects[currentFrame].countCommandBuffer);
 
 	// Bind descriptor sets once for all subpasses (matches vkrender.cc: bindDescriptorSets
 	// is called immediately after beginCountFrameRender, before any count draw).
@@ -2643,16 +2668,23 @@ bool HeadlessRenderer::readFeedback() {
 }
 
 // Record image copy commands into an already-begun command buffer.
-// Copies from the render target (resolveAttachment or colorAttachment) to the
-// host-readable destination image, with proper layout transitions.
-void HeadlessRenderer::recordCopyToHost(VkCommandBuffer cmd, glm::ivec2 targetSize, bool useResolve) {
+// Copies the rendered area of the render target (resolveAttachment or
+// colorAttachment) to the host-readable destination image, with proper layout
+// transitions. With downsample > 1 the image is first averaged down on the GPU,
+// so that only the final pixels are transferred.
+void HeadlessRenderer::recordCopyToHost(VkCommandBuffer cmd, int downsample, bool useResolve) {
 	VkImage srcImage = useResolve ? resolveAttachment.image : colorAttachment.image;
+	const glm::ivec2 outputSize = renderSize / downsample;
 
-	if (targetSize.x != hostReadableDestinationImageSize.x || targetSize.y != hostReadableDestinationImageSize.y) {
+	// Sized for the whole render target, so that the size of the rendered area
+	// can change without allocating new images.
+	const glm::ivec2 hostSize = currentTargetSize / downsample;
+	if (hostSize != hostReadableDestinationImageSize || downsample != downsampleFactor) {
 		if (hostReadableDestinationImageInitalized) {
 			destroyHostReadableDestinationImage();
 		}
-		hostReadableDestinationImageSize = targetSize;
+		hostReadableDestinationImageSize = hostSize;
+		downsampleFactor = downsample;
 		createHostReadableDestinationImage(hostReadableDestinationImageSize);
 		vkMapMemory(device, hostReadableDestinationImageMemory, 0, VK_WHOLE_SIZE, 0, (void**)&hostReadableDestinationImageMapped);
 		hostReadableDestinationImageInitalized = true;
@@ -2673,6 +2705,38 @@ void HeadlessRenderer::recordCopyToHost(VkCommandBuffer cmd, glm::ivec2 targetSi
 		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		0, 0, nullptr, 0, nullptr, 1, &srcBarrier);
 
+	// Halve the image until it has the output size. Each step samples exactly
+	// midway between 2x2 pixels, so linear filtering yields their average.
+	VkImage copyImage = srcImage;
+	uint32_t copyLevel = 0;
+	glm::ivec2 size = renderSize;
+	for (int factor = downsample; factor > 1; factor /= 2) {
+		const uint32_t level = copyImage == srcImage ? 0 : copyLevel + 1;
+		const VkImageSubresourceRange levelRange = { VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1 };
+
+		vks::tools::insertImageMemoryBarrier(cmd, downsampleImage,
+			0, VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, levelRange);
+
+		VkImageBlit blit = {};
+		blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, copyLevel, 0, 1 };
+		blit.srcOffsets[1] = { size.x, size.y, 1 };
+		blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
+		blit.dstOffsets[1] = { size.x / 2, size.y / 2, 1 };
+		vkCmdBlitImage(cmd, copyImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			downsampleImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+
+		vks::tools::insertImageMemoryBarrier(cmd, downsampleImage,
+			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, levelRange);
+
+		copyImage = downsampleImage;
+		copyLevel = level;
+		size /= 2;
+	}
+
 	// Transition destination image to transfer destination layout.
 	vks::tools::insertImageMemoryBarrier(cmd, hostReadableDestinationImage,
 		0, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2681,13 +2745,14 @@ void HeadlessRenderer::recordCopyToHost(VkCommandBuffer cmd, glm::ivec2 targetSi
 
 	VkImageCopy region = {};
 	region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.srcSubresource.mipLevel = copyLevel;
 	region.srcSubresource.layerCount = 1;
 	region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	region.dstSubresource.layerCount = 1;
-	region.extent.width = targetSize.x;
-	region.extent.height = targetSize.y;
+	region.extent.width = outputSize.x;
+	region.extent.height = outputSize.y;
 	region.extent.depth = 1;
-	vkCmdCopyImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	vkCmdCopyImage(cmd, copyImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 		hostReadableDestinationImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
 	// Transition destination to GENERAL layout for host mapping.
@@ -2706,12 +2771,14 @@ void HeadlessRenderer::recordCopyToHost(VkCommandBuffer cmd, glm::ivec2 targetSi
 // CPU-side pixel read from already-mapped host-visible image.
 // The GPU copy was recorded into the main command buffer and executed as part
 // of a single submit.  We only wait + read here — no Vulkan recording or submission.
-unsigned char* HeadlessRenderer::copyToHost(glm::ivec2 /*targetSize*/, VkSubresourceLayout* imageSubresourceLayout, bool /*useResolve*/) {
+unsigned char* HeadlessRenderer::copyToHost(VkSubresourceLayout* imageSubresourceLayout) {
 	VkImageSubresource subResource{};
 	subResource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	VkSubresourceLayout subResourceLayout;
 	vkGetImageSubresourceLayout(device, hostReadableDestinationImage, &subResource, &subResourceLayout);
 
+	// Only the rows of the rendered area.
+	subResourceLayout.size = subResourceLayout.rowPitch * (renderSize.y / downsampleFactor);
 	*imageSubresourceLayout = subResourceLayout;
 
 	const char* imagedata = (const char*)hostReadableDestinationImageMapped;
@@ -2752,12 +2819,32 @@ void HeadlessRenderer::createHostReadableDestinationImage(glm::ivec2 size) {
 	memAllocInfo.memoryTypeIndex = getMemoryTypeIndex(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
 	VK_CHECK_RESULT(vkAllocateMemory(device, &memAllocInfo, nullptr, &hostReadableDestinationImageMemory));
 	VK_CHECK_RESULT(vkBindImageMemory(device, hostReadableDestinationImage, hostReadableDestinationImageMemory, 0));
+
+	if (downsampleFactor <= 1) return;
+
+	// Images for averaging down on the GPU: one level for each halving.
+	imgCreateInfo.extent.width = size.x * downsampleFactor / 2;
+	imgCreateInfo.extent.height = size.y * downsampleFactor / 2;
+	imgCreateInfo.mipLevels = downsampleFactor > 2 ? 2 : 1;
+	imgCreateInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+	imgCreateInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	VK_CHECK_RESULT(vkCreateImage(device, &imgCreateInfo, nullptr, &downsampleImage));
+	vkGetImageMemoryRequirements(device, downsampleImage, &memRequirements);
+	memAllocInfo.allocationSize = memRequirements.size;
+	memAllocInfo.memoryTypeIndex = getMemoryTypeIndex(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	VK_CHECK_RESULT(vkAllocateMemory(device, &memAllocInfo, nullptr, &downsampleImageMemory));
+	VK_CHECK_RESULT(vkBindImageMemory(device, downsampleImage, downsampleImageMemory, 0));
 }
 
 void HeadlessRenderer::destroyHostReadableDestinationImage() {
 	vkUnmapMemory(device, hostReadableDestinationImageMemory);
 	vkFreeMemory(device, hostReadableDestinationImageMemory, nullptr);
 	vkDestroyImage(device, hostReadableDestinationImage, nullptr);
+	if (downsampleImage) vkDestroyImage(device, downsampleImage, nullptr);
+	if (downsampleImageMemory) vkFreeMemory(device, downsampleImageMemory, nullptr);
+	downsampleImage = VK_NULL_HANDLE;
+	downsampleImageMemory = VK_NULL_HANDLE;
+	hostReadableDestinationImageInitalized = false;
 }
 
 // ============================================================================
@@ -3654,7 +3741,8 @@ void HeadlessRenderer::uploadToPersistentBuffer(
 	bool useIBL,
 	const std::string& iblPath,
 	DrawMode drawMode,
-	bool remesh
+	bool remesh,
+	int downsample
 ) {
 	// Per-frame Vulkan calls may throw V3dVulkanError (see the
 	// VK_CHECK_RESULT redefinition at the top of this file). The catch at
@@ -3680,6 +3768,18 @@ void HeadlessRenderer::uploadToPersistentBuffer(
 
 	targetSize.x = std::min(targetSize.x, (int)maxFramebufferWidth);
 	targetSize.y = std::min(targetSize.y, (int)maxFramebufferHeight);
+	renderSize = targetSize;
+
+	// Recreating the render target is slow, so keep one that is large enough,
+	// unless most of it would be wasted, and draw to a part of it. New targets
+	// are rounded up, so that small changes of the size still fit.
+	if (initialized && currentTargetSize.x >= targetSize.x && currentTargetSize.y >= targetSize.y &&
+	    (double)currentTargetSize.x * currentTargetSize.y <= 4.0 * targetSize.x * targetSize.y) {
+		targetSize = currentTargetSize;
+	} else {
+		targetSize.x = std::min((targetSize.x + 127) / 128 * 128, (int)maxFramebufferWidth);
+		targetSize.y = std::min((targetSize.y + 127) / 128 * 128, (int)maxFramebufferHeight);
+	}
 
 	// Unify with vkrender.cc: use a single Opaque boolean instead of pipelineMode.
 	// pipelineMode oscillates between OUTLINE(MaterialOnly) and NORMAL(Mixed), causing
@@ -4003,8 +4103,8 @@ void HeadlessRenderer::uploadToPersistentBuffer(
 
 	VkRenderPassBeginInfo renderPassBeginInfo = {};
 	renderPassBeginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-	renderPassBeginInfo.renderArea.extent.width = targetSize.x;
-	renderPassBeginInfo.renderArea.extent.height = targetSize.y;
+	renderPassBeginInfo.renderArea.extent.width = renderSize.x;
+	renderPassBeginInfo.renderArea.extent.height = renderSize.y;
 	// Opaque: 2 clear values (color + depth). Transparent: 3 (color + depth + resolve).
 	renderPassBeginInfo.clearValueCount = isOpaque ? 2 : 3;
 	renderPassBeginInfo.pClearValues = clearValues;
@@ -4013,6 +4113,7 @@ void HeadlessRenderer::uploadToPersistentBuffer(
 	renderPassBeginInfo.framebuffer = isOpaque ? opaqueFramebuffer : graphicsFramebuffer;
 
 	vkCmdBeginRenderPass(frameObjects[currentFrame].commandBuffer, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+	setRenderArea(frameObjects[currentFrame].commandBuffer);
 
 	// Push constants for all draw calls: uvec4 constants + vec4 background (32 bytes).
 	// Every draw pushes the full PushConstants to both the fragment and the
@@ -4158,7 +4259,7 @@ void HeadlessRenderer::uploadToPersistentBuffer(
 
 	// Record the image copy-to-host commands directly into the main command buffer
 	// so render + copy execute as a single GPU batch with one CPU-GPU round-trip.
-	recordCopyToHost(frameObjects[currentFrame].commandBuffer, targetSize, hasTransparency);
+	recordCopyToHost(frameObjects[currentFrame].commandBuffer, downsample, hasTransparency);
 
 	VK_CHECK_RESULT(vkEndCommandBuffer(frameObjects[currentFrame].commandBuffer));
 
@@ -4218,7 +4319,7 @@ void HeadlessRenderer::uploadToPersistentBuffer(
 	// frame's timeline value. (Okular/Qt requires valid pixels when render() returns.)
 	safeWaitTimelineSemaphore(frameObjects[submitFrame].timelineValue, "render timeline");
 
-	unsigned char* returnData = copyToHost(targetSize, imageSubresourceLayout, hasTransparency);
+	unsigned char* returnData = copyToHost(imageSubresourceLayout);
 
 	return returnData;
 	} catch (V3dVulkanError& e) {
