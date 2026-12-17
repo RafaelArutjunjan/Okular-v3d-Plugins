@@ -34,7 +34,11 @@
 // ========== begin v3d ==========
 #include <QCache>
 #include <QHash>
+#include <QMutex>
+#include <QThreadPool>
 #include <atomic>
+#include <set>
+#include <tuple>
 #include "V3dModelManager.h"
 // ========== end v3d ==========
 
@@ -239,6 +243,25 @@ private:
     // Cache key for `request`, and whether the page's background may be
     // cached at all (v3d models, or frame-switching push-button widgets).
     BackgroundKey backgroundKeyFor(const Okular::PixmapRequest *request, bool &cacheable);
+
+    // m_BackgroundCache is also filled by the pre-render workers below, so
+    // every access goes through these helpers (m_CacheMutex is always taken
+    // after, never before, userMutex()).
+    QMutex m_CacheMutex;
+    QImage cacheLookup(const BackgroundKey &key);
+    void cacheStore(const BackgroundKey &key, const QImage &image);
+    static quint64 visibilitySignature(const QList<bool> &visible);
+
+    // Pre-rendering of animation frames: when a frame-switching page is first
+    // requested at some size (this includes Okular's preload request for the
+    // next slide), all of its frame states are rendered in the background
+    // with private poppler document instances, so the animation never has to
+    // render a frame while playing. Disabled for password protected files
+    // and documents not loaded from a path.
+    QThreadPool m_PrewarmPool;
+    std::set<std::tuple<int, int, int, int, int>> m_PrewarmScheduled;
+    std::atomic<bool> m_PrewarmCancel{ false };
+    void schedulePrewarm(const Okular::PixmapRequest *request, double dpiX, double dpiY);
 // ========== end v3d ==========
 };
 

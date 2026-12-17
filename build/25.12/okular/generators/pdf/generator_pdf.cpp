@@ -684,6 +684,7 @@ PDFGenerator::PDFGenerator(QObject *parent, const QVariantList &args)
     , annotProxy(nullptr)
     , certStore(nullptr)
 {
+    m_PrewarmPool.setMaxThreadCount(3);
     setFeature(Threaded);
     setFeature(TextExtraction);
     setFeature(FontInfo);
@@ -722,6 +723,10 @@ PDFGenerator::PDFGenerator(QObject *parent, const QVariantList &args)
 
 PDFGenerator::~PDFGenerator()
 {
+    // The pre-render workers store into m_BackgroundCache: stop them first.
+    m_PrewarmCancel = true;
+    m_PrewarmPool.clear();
+    m_PrewarmPool.waitForDone();
     delete pdfOptionsPage;
     delete certStore;
     for (auto it = m_additionalDocumentActions.begin(); it != m_additionalDocumentActions.end(); it++) {
@@ -782,8 +787,13 @@ Okular::Document::OpenResult PDFGenerator::init(QList<Okular::Page *> &pagesVect
     // return the old document's background). The 3D model state itself is
     // reset in SetDocument() -> V3dModelManager::Clear(). Guarded with the
     // same userMutex image() uses for these caches.
+    ++m_CacheGeneration;
     userMutex()->lock();
-    m_BackgroundCache.clear();
+    {
+        QMutexLocker cacheLocker(&m_CacheMutex);
+        m_BackgroundCache.clear();
+        m_PrewarmScheduled.clear();
+    }
     m_LastPageImage = {};
     userMutex()->unlock();
     // ========== end v3d ==========
@@ -1429,17 +1439,180 @@ PDFGenerator::BackgroundKey PDFGenerator::backgroundKeyFor(const Okular::PixmapR
     if (fields.size() < 2) {
         return key;
     }
-    quint64 sig = 1469598103934665603ULL; // FNV-1a
+    QList<bool> visible;
+    visible.reserve(fields.size());
     for (const Okular::FormField *field : fields) {
         if (field->type() != Okular::FormField::FormButton || static_cast<const Okular::FormFieldButton *>(field)->buttonType() != Okular::FormFieldButton::Push) {
             return key;
         }
-        sig ^= field->isVisible() ? 0x9e3779b97f4a7c15ULL : 0x7f4a7c15ULL;
-        sig *= 1099511628211ULL;
+        visible << field->isVisible();
     }
-    key.stateSig = sig;
+    key.stateSig = visibilitySignature(visible);
     cacheable = true;
     return key;
+}
+
+quint64 PDFGenerator::visibilitySignature(const QList<bool> &visible)
+{
+    quint64 sig = 1469598103934665603ULL; // FNV-1a
+    for (const bool v : visible) {
+        sig ^= v ? 0x9e3779b97f4a7c15ULL : 0x7f4a7c15ULL;
+        sig *= 1099511628211ULL;
+    }
+    return sig;
+}
+
+QImage PDFGenerator::cacheLookup(const BackgroundKey &key)
+{
+    QMutexLocker locker(&m_CacheMutex);
+    const QImage *hit = m_BackgroundCache.object(key);
+    return hit != nullptr ? *hit : QImage();
+}
+
+void PDFGenerator::cacheStore(const BackgroundKey &key, const QImage &image)
+{
+    QMutexLocker locker(&m_CacheMutex);
+    m_BackgroundCache.insert(key, new QImage(image), (int)(image.sizeInBytes() / 1024));
+}
+
+void PDFGenerator::schedulePrewarm(const Okular::PixmapRequest *request, double dpiX, double dpiY)
+{
+    if (documentFilePath.isEmpty() || documentHasPassword || m_PrewarmCancel) {
+        return;
+    }
+    const Okular::Page *page = request->page();
+    const int generation = m_CacheGeneration.load();
+    const std::tuple<int, int, int, int, int> id{ page->number(), (int)request->width(), (int)request->height(), (int)page->rotation(), generation };
+    {
+        QMutexLocker locker(&m_CacheMutex);
+        if (!m_PrewarmScheduled.insert(id).second) {
+            return;
+        }
+    }
+
+    // Names and current visibility of the page's widgets, in the same order
+    // backgroundKeyFor() uses for the cache key.
+    const QList<Okular::FormField *> fields = page->formFields();
+    QStringList names;
+    QList<bool> visible0;
+    for (const Okular::FormField *field : fields) {
+        names << field->fullyQualifiedName();
+        visible0 << field->isVisible();
+    }
+    if (names.contains(QString()) || QSet<QString>(names.begin(), names.end()).size() != names.size()) {
+        return; // unnamed or duplicate names: cannot map them to the private document
+    }
+
+    // animate-package frames are the widgets "<n>.0" .. "<n>.<last>": one
+    // group sharing a name prefix, exactly one of which is visible at a time.
+    // Everything else (the control buttons) is left as it is.
+    QString prefix;
+    bool havePrefix = false;
+    for (int i = 0; i < names.size(); ++i) {
+        if (visible0[i]) {
+            continue;
+        }
+        const QString p = names[i].left(names[i].lastIndexOf(QLatin1Char('.')) + 1);
+        if (p.isEmpty() || (havePrefix && p != prefix)) {
+            return; // not a single frame group: leave it to the on-demand cache
+        }
+        prefix = p;
+        havePrefix = true;
+    }
+    if (!havePrefix) {
+        return;
+    }
+    QList<int> group;
+    int visibleInGroup = 0;
+    for (int i = 0; i < names.size(); ++i) {
+        if (names[i].startsWith(prefix)) {
+            group << i;
+            visibleInGroup += visible0[i] ? 1 : 0;
+        }
+    }
+    if (group.size() < 2 || visibleInGroup != 1) {
+        return;
+    }
+    QList<QList<bool>> states; // one per frame: only that group member visible
+    for (const int shown : std::as_const(group)) {
+        QList<bool> state = visible0;
+        for (const int i : std::as_const(group)) {
+            state[i] = (i == shown);
+        }
+        states << state;
+    }
+
+    const QString path = documentFilePath;
+    const int pageNumber = page->number();
+    const int width = request->width();
+    const int height = request->height();
+    const int rotation = (int)page->rotation();
+    const Poppler::Document::RenderHints hints = pdfdoc->renderHints();
+    const QColor paperColor = pdfdoc->paperColor();
+    const int nThreads = qMin(m_PrewarmPool.maxThreadCount(), (int)states.size());
+
+    for (int t = 0; t < nThreads; ++t) {
+        m_PrewarmPool.start([=, this]() {
+            QThread::currentThread()->setPriority(QThread::LowPriority);
+            std::unique_ptr<Poppler::Document> doc;
+            std::unique_ptr<Poppler::Page> poppler;
+            std::vector<std::unique_ptr<Poppler::FormField>> popplerFields;
+            QHash<QString, Poppler::FormField *> byName;
+
+            for (int s = t; s < states.size(); s += nThreads) {
+                if (m_PrewarmCancel || m_CacheGeneration.load() != generation) {
+                    return;
+                }
+                BackgroundKey key;
+                key.page = pageNumber;
+                key.width = width;
+                key.height = height;
+                key.rotation = rotation;
+                key.stateSig = visibilitySignature(states[s]);
+                key.generation = generation;
+                if (!cacheLookup(key).isNull()) {
+                    continue;
+                }
+                if (!doc) {
+                    // Private instance: the live document's widget visibility
+                    // belongs to the running animation and must not be touched.
+                    doc = Poppler::Document::load(path, nullptr, nullptr);
+                    if (!doc || doc->isLocked()) {
+                        return;
+                    }
+                    doc->setPaperColor(paperColor);
+                    for (const Poppler::Document::RenderHint hint : { Poppler::Document::Antialiasing,
+                                                                      Poppler::Document::TextAntialiasing,
+                                                                      Poppler::Document::TextHinting,
+                                                                      Poppler::Document::OverprintPreview,
+                                                                      Poppler::Document::ThinLineSolid,
+                                                                      Poppler::Document::ThinLineShape }) {
+                        doc->setRenderHint(hint, hints.testFlag(hint));
+                    }
+                    poppler = doc->page(pageNumber);
+                    if (!poppler) {
+                        return;
+                    }
+                    popplerFields = poppler->formFields();
+                    for (const auto &pf : popplerFields) {
+                        byName.insert(pf->fullyQualifiedName(), pf.get());
+                    }
+                }
+                for (int i = 0; i < names.size(); ++i) {
+                    Poppler::FormField *pf = byName.value(names[i], nullptr);
+                    if (pf == nullptr) {
+                        return;
+                    }
+                    pf->setVisible(states[s][i]);
+                }
+                const QImage image = poppler->renderToImage(dpiX, dpiY, -1, -1, -1, -1, Poppler::Page::Rotate0, nullptr, nullptr, nullptr, QVariant());
+                if (m_PrewarmCancel || m_CacheGeneration.load() != generation || image.isNull() || image.size() != QSize(width, height)) {
+                    continue;
+                }
+                cacheStore(key, image);
+            }
+        });
+    }
 }
 
 QImage PDFGenerator::image(Okular::PixmapRequest *request)
@@ -1491,9 +1664,8 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
         if (isPreloadRequest) {
             bool preloadCacheable = false;
             const BackgroundKey bgKey = backgroundKeyFor(request, preloadCacheable);
-            const QImage *hit = preloadCacheable ? m_BackgroundCache.object(bgKey) : nullptr;
-            if (hit != nullptr && !hit->isNull()) {
-                QImage cached = *hit; // implicitly shared copy
+            const QImage cached = preloadCacheable ? cacheLookup(bgKey) : QImage();
+            if (!cached.isNull()) {
                 userMutex()->unlock();
                 return cached;
             }
@@ -1542,10 +1714,11 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
     bool bgHit = false;
     QImage img;
     if (bgCacheable) {
-        const QImage *hit = m_BackgroundCache.object(bgKey);
-        if (hit != nullptr && !hit->isNull()) {
-            img = *hit; // implicitly shared, no pixel copy
-            bgHit = true;
+        img = cacheLookup(bgKey); // implicitly shared, no pixel copy
+        bgHit = !img.isNull();
+        const bool isThumbnailRequest = (request->priority() == THUMBNAILS_PRIO || request->priority() == THUMBNAILS_PRELOAD_PRIO);
+        if (bgKey.stateSig != 0 && !isThumbnailRequest) {
+            schedulePrewarm(request, fakeDpiX, fakeDpiY);
         }
     }
     if (!p) {
@@ -1579,7 +1752,7 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
     if (bgCacheable && p && !img.isNull() && !bgHit && !request->shouldAbortRender()) {
         bool stillCacheable = false;
         if (backgroundKeyFor(request, stillCacheable) == bgKey && stillCacheable) {
-            m_BackgroundCache.insert(bgKey, new QImage(img), (int)(img.sizeInBytes() / 1024));
+            cacheStore(bgKey, img);
         }
     }
 
