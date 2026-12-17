@@ -34,6 +34,10 @@ struct V3dModel {
     glm::vec2 minBound; // Normalized [0.0, 1.0] bounds of the model on its page
     glm::vec2 maxBound;
 
+    // The model does not react to the mouse or keyboard, e.g. because its PDF
+    // annotation is read-only. It is still rendered at every zoom level.
+    bool readOnly{ false };
+
     // Zoom state (matches Asymptote renderBase.cc naming)
     float Zoom{ 1.0f };
     float lastzoom{ 1.0f };

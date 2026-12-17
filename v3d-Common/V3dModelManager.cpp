@@ -914,6 +914,8 @@ bool V3dModelManager::mouseButtonPressEvent(QMouseEvent* event) {
 
         if (!(horizontallyOnModel && verticallyOnModel)) continue; // Making the assumption no two models overlap
 
+        if (model.readOnly) break; // Okular handles the click instead
+
         modelMouseIsOver = &model;
         break;
         } // QMutexLocker scope
@@ -980,7 +982,7 @@ bool V3dModelManager::wheelEvent(QWheelEvent* event) {
 
     if (m_Models.size() == 1 && m_Models[0].size() == 1) {
         const auto& model = m_Models[0][0];
-        if (model.minBound.x <= 0.0f && model.maxBound.x >= 1.0f &&
+        if (!model.readOnly && model.minBound.x <= 0.0f && model.maxBound.x >= 1.0f &&
             model.minBound.y <= 0.0f && model.maxBound.y >= 1.0f) {
             // Standalone v3d: zoom directly
             targetModel = &m_Models[0][0];
@@ -1064,6 +1066,7 @@ bool V3dModelManager::keyPressEvent(QKeyEvent* event) {
             bool verticallyOnModel = normalizedMousePositionOnPage.y > model.minBound.y && normalizedMousePositionOnPage.y < model.maxBound.y;
 
             if (horizontallyOnModel && verticallyOnModel) {
+                if (model.readOnly) return false;
                 model.home();
                 // Exception to the gesture-end catch-up rule: a mode/home
                 // keystroke refreshes only the CURRENT window (per the
@@ -1089,6 +1092,7 @@ bool V3dModelManager::keyPressEvent(QKeyEvent* event) {
             bool verticallyOnModel = normalizedMousePositionOnPage.y > model.minBound.y && normalizedMousePositionOnPage.y < model.maxBound.y;
 
             if (horizontallyOnModel && verticallyOnModel) {
+                if (model.readOnly) return false;
                 model.cycleMode();
                 // See the Key_H case above: current window only.
                 refreshPixmap((size_t)pageMouseIsOver);

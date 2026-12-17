@@ -2419,7 +2419,10 @@ void PDFGenerator::addV3dModelsFromAnnotation(Poppler::Annotation *annotation, O
         glm::vec2 minBound{ bound.left(), bound.top() };
         glm::vec2 maxBound{ bound.right(), bound.bottom() };
 
-        modelManager.AddModel(V3dModel{ xdrFile, minBound, maxBound, decompressedData.size() }, page->number());
+        V3dModel model{ xdrFile, minBound, maxBound, decompressedData.size() };
+        // Poppler's name for the ReadOnly flag of the PDF standard
+        model.readOnly = annotation->flags().testFlag(Poppler::Annotation::DenyWrite);
+        modelManager.AddModel(std::move(model), page->number());
     }
 }
 
