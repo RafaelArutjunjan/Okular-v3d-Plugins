@@ -328,6 +328,23 @@ void V3dModelManager::AddModel(V3dModel model, size_t pageNumber) {
     m_ModelImages[pageNumber].push_back(QImage{ });
 }
 
+// Supersampling factor: models are rendered with this many times more pixels in
+// each direction and averaged down, which smooths all edges. Set with
+// OKULAR_V3D_SUPERSAMPLE (1 turns it off). Reduced for large images, to limit
+// memory use and stay within the framebuffer size of the device.
+static int supersampling(int width, int height) {
+    static const int requested = [] {
+        const char* env = std::getenv("OKULAR_V3D_SUPERSAMPLE");
+        return env ? std::clamp(std::atoi(env), 1, 4) : 2;
+    }();
+    const double maxPixels = 64e6;
+    int factor = requested;
+    while (factor > 1 && (factor * (double)std::max(width, height) > 16384.0 ||
+                          (double)factor * factor * width * height > maxPixels))
+        --factor;
+    return factor;
+}
+
 QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int imageWidth, int imageHeight) {
     QMutexLocker locker(&m_ModelsMutex);
 
@@ -487,6 +504,12 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
         m_Models[pageNumber][modelIndex].remesh = true;
     }
 
+    // From here on, imageWidth and imageHeight are the supersampled size.
+    const int outputWidth = imageWidth, outputHeight = imageHeight;
+    const int supersample = supersampling(imageWidth, imageHeight);
+    imageWidth *= supersample;
+    imageHeight *= supersample;
+
     // clearData() -- matches Asymptote prepareScene()
     materialData.clear();
     colorData.clear();
@@ -514,7 +537,7 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
         // render, so an all-culled scene (e.g. translated fully offscreen) shows
         // the v3d background color, not black.
         const auto& bg = m_Models[pageNumber][modelIndex].file->headerInfo.background;
-        QImage image{ imageWidth, imageHeight, QImage::Format_RGB32 };
+        QImage image{ outputWidth, outputHeight, QImage::Format_RGB32 };
         image.fill(QColor(qBound(0, int(bg.r * 255.0f + 0.5f), 255),
                           qBound(0, int(bg.g * 255.0f + 0.5f), 255),
                           qBound(0, int(bg.b * 255.0f + 0.5f), 255)));
@@ -567,7 +590,7 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
 
     if (!imageData) {
         LOG("[v3d] RenderModel: EXIT - HeadlessRenderer::render returned nullptr\n");
-        QImage image{ imageWidth, imageHeight, QImage::Format_ARGB32 };
+        QImage image{ outputWidth, outputHeight, QImage::Format_ARGB32 };
         image.fill(Qt::black);
         return image;
     }
@@ -609,6 +632,8 @@ QImage V3dModelManager::RenderModel(size_t pageNumber, size_t modelIndex, int im
     // against the v3d background color, so the final pixel colors are correct
     // and no further alpha blending is needed.
     image = image.convertToFormat(QImage::Format_RGB32);
+    if (supersample > 1)
+        image = image.scaled(outputWidth, outputHeight, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 
     // Prevent Qt/Okular from applying sRGB gamma correction on display.
     // The shader handles color space (OUTPUT_AS_SRGB when srgb=true).
