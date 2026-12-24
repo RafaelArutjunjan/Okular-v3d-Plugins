@@ -133,6 +133,7 @@ V3dBezierPatch::V3dBezierPatch(std::array<TRIPLE, 16> controlPoints, UINT center
     , controlPoints{ controlPoints }
     , centerIndex{ centerIndex }
     , materialIndex{ materialIndex } {
+        V3dObject::centerIndex = centerIndex;
         // Compute tight bounds at construction time (matches drawsurface.cc).
         triple Controls[16];
         for (int i = 0; i < 16; ++i)
@@ -251,6 +252,7 @@ V3dBezierTriangle::V3dBezierTriangle(std::array<TRIPLE, 10> controlPoints, UINT 
     , controlPoints{ controlPoints }
     , centerIndex{ centerIndex }
     , materialIndex{ materialIndex } {
+        V3dObject::centerIndex = centerIndex;
         // Compute tight bounds at construction time (matches drawsurface.cc).
         triple Controls[10];
         for (int i = 0; i < 10; ++i)
@@ -1192,6 +1194,31 @@ V3dTriangleGroup::V3dTriangleGroup(
         xdrFile >> materialIndex;
     }
 
+V3dTriangleGroup::V3dTriangleGroup(
+    std::vector<TRIPLE> positions,
+    std::vector<TRIPLE> normals,
+    std::vector<RGBA> colors,
+    std::vector<std::array<UINT, 3>> indices,
+    UINT centerIndex,
+    UINT materialIndex)
+    : V3dObject{ ObjectTypes::TRIANGLES }
+    , nI(static_cast<UINT>(indices.size()))
+    , nP(static_cast<UINT>(positions.size()))
+    , vertexPositions(std::move(positions))
+    , nN(static_cast<UINT>(normals.size()))
+    , vertexNormalArray(std::move(normals))
+    , explicitNI(0)
+    , nC(static_cast<UINT>(colors.size()))
+    , vertexColorArray(std::move(colors))
+    , explicitCI(0)
+    , positionIndices(std::move(indices))
+    , normalIndices(positionIndices)
+    , colorIndices(positionIndices)
+    , centerIndex(centerIndex)
+    , materialIndex(materialIndex) {
+        V3dObject::centerIndex = centerIndex;
+    }
+
 void V3dTriangleGroup::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) {
     (void)imageWidth; (void)imageHeight; (void)orthographic;
     camp::materialIndex = materialIndex;
@@ -2061,6 +2088,7 @@ V3dBezierCurve::V3dBezierCurve(std::array<TRIPLE, 4> controlPoints, UINT centerI
     , controlPoints{ controlPoints }
     , centerIndex{ centerIndex }
     , materialIndex{ materialIndex } {
+        V3dObject::centerIndex = centerIndex;
         // Compute tight bounds at construction time (matches drawsurface.cc).
         triple Controls[4];
         for (int i = 0; i < 4; ++i)
@@ -2151,6 +2179,7 @@ V3dLineSegment::V3dLineSegment(std::array<TRIPLE, 2> endpoints, UINT centerIndex
     , endpoints{ endpoints }
     , centerIndex{ centerIndex }
     , materialIndex{ materialIndex } {
+        V3dObject::centerIndex = centerIndex;
         // Straight geometry: bounds = min/max of endpoints.
         V3dObject::Min = triple(endpoints[0].x, endpoints[0].y, endpoints[0].z);
         V3dObject::Max = triple(endpoints[0].x, endpoints[0].y, endpoints[0].z);
@@ -2220,6 +2249,9 @@ V3dPixel::V3dPixel(
 
         xdrFile >> materialIndex;
     }
+
+V3dPixel::V3dPixel(TRIPLE position, REAL width, UINT materialIndex)
+    : V3dObject{ ObjectTypes::PIXEL }, position(position), width(width), materialIndex(materialIndex) { }
 
 void V3dPixel::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) {
     (void)imageWidth; (void)imageHeight; (void)sceneMinBound; (void)sceneMaxBound;

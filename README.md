@@ -9,6 +9,8 @@ Adds support for opening v3d files directly inside of Okular, currently rotation
 ## PDF
 Adds support for opening pdf files with v3d files embedded inside, currently rotation, zooming and panning of models is supported, however v3d files must be prerendered.
 
+PDF files with embedded PRC models, as written by Asymptote with `settings.prc=true` or by the LaTeX package media9, are supported as well. Highly compressed meshes, trimmed CAD surfaces and textures are not shown yet.
+
 ## Installing
 1. Install Okular through your favourite package manager
 2. Find out what version of Okular you have installed either by running `okular --version` or launching Okular, clicking on `help` in the top bar and then `About Okular` in the drop-down. The version will have the format: `YY.MM.0X` where YY is the year, MM is the month, and 0X is the sub-version.

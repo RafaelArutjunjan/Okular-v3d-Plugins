@@ -23,6 +23,12 @@ V3dModel::V3dModel(xdr::memixstream& xdrFile, const glm::vec2& minBound, const g
     initProjection();
 }
 
+V3dModel::V3dModel(std::unique_ptr<V3dFile> file, const glm::vec2& minBound, const glm::vec2& maxBound)
+    : minBound(minBound), maxBound(maxBound), file(std::move(file)) {
+
+    initProjection();
+}
+
 // Match Asymptote renderBase.cc constructor exactly:
 //   Shift = args.shift / Zoom0;
 //   H = orthographic ? 0.0 : -tan(0.5*Angle)*Zmax;
@@ -32,7 +38,7 @@ void V3dModel::initProjection() {
 
     cx = 0.0;
     cy = 0.0;
-    cz = 0.5 * (file->headerInfo.minBound.z + file->headerInfo.maxBound.z);
+    cz = file->rotationCenterZ.value_or(0.5 * (file->headerInfo.minBound.z + file->headerInfo.maxBound.z));
 
     Zoom = file->headerInfo.initialZoom;
     lastzoom = Zoom;

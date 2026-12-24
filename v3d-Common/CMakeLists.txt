@@ -6,6 +6,10 @@ add_library(v3dCommon SHARED
     V3dFile/V3dObject.cpp
     V3dFile/V3dUtil.cpp
     V3dFile/V3dHeaderInfo.cpp
+    Prc/PrcBitStream.cpp
+    Prc/PrcDocument.cpp
+    Prc/PrcScene.cpp
+    Prc/Pdf3dView.cpp
     Utility/ProtectedFunctionCaller.cpp
     Utility/EventFilter.cpp
     Utility/ApplicationEventFilter.cpp
@@ -20,6 +24,7 @@ add_library(v3dCommon SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/../asymptote/bezierpatch.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/../asymptote/beziercurve.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/../asymptote/bound.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/../asymptote/prc/PRCdouble.cc
 )
 
 target_include_directories(v3dCommon PUBLIC

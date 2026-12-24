@@ -11,6 +11,7 @@ struct V3dModel {
     // totalBytes is the size of the stream's buffer (see V3dFile); the
     // parser validates the data's length/count claims against it.
     V3dModel(xdr::memixstream& xdrFile, const glm::vec2& minBound, const glm::vec2& maxBound, std::size_t totalBytes);
+    V3dModel(std::unique_ptr<V3dFile> file, const glm::vec2& minBound, const glm::vec2& maxBound);
     V3dModel(const V3dModel& other) = default;
     V3dModel(V3dModel&& other) noexcept = default;
     V3dModel& operator=(const V3dModel& other) = default;

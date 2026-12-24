@@ -31,6 +31,7 @@
 
 // ========== begin v3d ==========
 #include <QHash>
+#include "Prc/Pdf3dView.h"
 #include "V3dModelManager.h"
 // ========== end v3d ==========
 
@@ -197,6 +198,12 @@ private:
     // Add the v3d models embedded as rich-media file attachments on `page`
     // (exception boundary into the v3d parsing stack, see addAnnotations()).
     void addV3dModelsFromAnnotation(Poppler::Annotation *annotation, Okular::Page *page);
+    // The initial view of the annotation with this unique name in the current
+    // document, or nullptr if it is unknown. Only needed for PRC models.
+    const Pdf3dView *view3d(const QString &annotationName);
+    std::optional<std::vector<Pdf3dAnnotation>> m_3dViews;
+    // Only set while a document is loaded from memory
+    QByteArray m_DocumentData;
     // Render the page's v3d models onto `img` and update the v3d caches
     // (exception boundary into the v3d rendering stack, see image()).
     void renderV3dModels(QImage &img, Okular::PixmapRequest *request);

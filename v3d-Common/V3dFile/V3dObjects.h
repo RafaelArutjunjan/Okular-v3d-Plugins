@@ -255,6 +255,14 @@ public:
         V3D_BOOL doublePrecision,
         int64_t totalBytes,
         bool& stopParsing);
+    // One normal and, unless colors is empty, one color for every position.
+    V3dTriangleGroup(
+        std::vector<TRIPLE> positions,
+        std::vector<TRIPLE> normals,
+        std::vector<RGBA> colors,
+        std::vector<std::array<UINT, 3>> indices,
+        UINT centerIndex,
+        UINT materialIndex);
     ~V3dTriangleGroup() override = default;
 
     void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) override;
@@ -396,6 +404,7 @@ public:
     V3dPixel(
         xdr::ixstream& xdrFile, 
         V3D_BOOL doublePrecision);
+    V3dPixel(TRIPLE position, REAL width, UINT materialIndex);
     ~V3dPixel() override = default;
 
     void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) override;

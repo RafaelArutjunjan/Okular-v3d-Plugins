@@ -11,6 +11,8 @@
 */
 
 // ========== begin v3d ==========
+#include "Prc/PrcDocument.h"
+#include "Prc/PrcScene.h"
 #include <gzip/compress.hpp>
 #include <gzip/config.hpp>
 #include <gzip/decompress.hpp>
@@ -770,7 +772,10 @@ Okular::Document::OpenResult PDFGenerator::loadDocumentFromDataWithPassword(cons
     // create PDFDoc for the given file
     pdfdoc = Poppler::Document::loadFromData(fileData, nullptr, nullptr);
     documentFilePath = QString();
-    return init(pagesVector, password);
+    m_DocumentData = fileData;
+    const auto result = init(pagesVector, password);
+    m_DocumentData.clear();
+    return result;
 }
 
 Okular::Document::OpenResult PDFGenerator::init(QList<Okular::Page *> &pagesVector, const QString &password)
@@ -787,6 +792,7 @@ Okular::Document::OpenResult PDFGenerator::init(QList<Okular::Page *> &pagesVect
     // return the old document's background). The 3D model state itself is
     // reset in SetDocument() -> V3dModelManager::Clear(). Guarded with the
     // same userMutex image() uses for these caches.
+    m_3dViews.reset();
     ++m_CacheGeneration;
     userMutex()->lock();
     {
@@ -2362,6 +2368,29 @@ void PDFGenerator::addSynopsisChildren(const QList<Poppler::OutlineItem> &outlin
     }
 }
 
+const Pdf3dView *PDFGenerator::view3d(const QString &annotationName)
+{
+    if (!m_3dViews) {
+        m_3dViews.emplace();
+        QByteArray data = m_DocumentData;
+        if (data.isEmpty()) {
+            QFile file(documentFilePath);
+            if (file.open(QIODevice::ReadOnly)) {
+                data = file.readAll();
+            }
+        }
+        *m_3dViews = findPdf3dViews(reinterpret_cast<const uint8_t *>(data.constData()), data.size());
+    }
+
+    const std::string name = annotationName.toStdString();
+    for (const Pdf3dAnnotation &annotation : *m_3dViews) {
+        if (!name.empty() && annotation.name == name) {
+            return &annotation.view;
+        }
+    }
+    return m_3dViews->size() == 1 ? &m_3dViews->front().view : nullptr;
+}
+
 void PDFGenerator::addV3dModelsFromAnnotation(Poppler::Annotation *annotation, Okular::Page *page)
 {
     Poppler::RichMediaAnnotation *richMedia = dynamic_cast<Poppler::RichMediaAnnotation *>(annotation);
@@ -2386,7 +2415,25 @@ void PDFGenerator::addV3dModelsFromAnnotation(Poppler::Annotation *annotation, O
             continue;
         }
 
+        // Scripts that belong to the model
+        if (asset->name().endsWith(QLatin1String(".js"), Qt::CaseInsensitive)) {
+            continue;
+        }
+
         QByteArray fileData = embeddedFile->data();
+        const QRectF bound = annotation->boundary().normalized();
+        const glm::vec2 minBound{ bound.left(), bound.top() };
+        const glm::vec2 maxBound{ bound.right(), bound.bottom() };
+
+        if (PrcDocument::isPrc(reinterpret_cast<const uint8_t *>(fileData.constData()), fileData.size())) {
+            // The size of the annotation in points
+            const double width = bound.width() * page->width() * 72.0 / dpi().width();
+            const double height = bound.height() * page->height() * 72.0 / dpi().height();
+            V3dModel model{ loadPrc(reinterpret_cast<const uint8_t *>(fileData.constData()), fileData.size(), view3d(annotation->uniqueName()), width, height), minBound, maxBound };
+            model.readOnly = annotation->flags().testFlag(Poppler::Annotation::DenyWrite);
+            modelManager.AddModel(std::move(model), page->number());
+            continue;
+        }
 
         // Only run zlib on data that actually looks like a gzip
         // stream: gzip-hpp reports failure via return value instead
@@ -2396,7 +2443,7 @@ void PDFGenerator::addV3dModelsFromAnnotation(Poppler::Annotation *annotation, O
                        static_cast<unsigned char>(fileData[1]) == 0x8b);
 
         if (!isGzip) {
-            std::cerr << "v3d: embedded file is not gzip-compressed, skipping." << std::endl;
+            std::cerr << "v3d: embedded file is neither a v3d nor a PRC file, skipping." << std::endl;
             continue;
         }
 
@@ -2413,11 +2460,6 @@ void PDFGenerator::addV3dModelsFromAnnotation(Poppler::Annotation *annotation, O
         }
 
         xdr::memixstream xdrFile{ (uint8_t*)decompressedData.data(), decompressedData.size() };
-
-        QRectF bound = annotation->boundary().normalized();
-
-        glm::vec2 minBound{ bound.left(), bound.top() };
-        glm::vec2 maxBound{ bound.right(), bound.bottom() };
 
         V3dModel model{ xdrFile, minBound, maxBound, decompressedData.size() };
         // Poppler's name for the ReadOnly flag of the PDF standard
