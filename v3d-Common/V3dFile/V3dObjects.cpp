@@ -416,7 +416,7 @@ void V3dBezierPatchWithCornerColors::QueueMesh(int imageWidth, int imageHeight, 
         S.Onscreen = false;
         S.data.clear();
         S.transparent = transparent;
-        S.color = NULL;
+        S.color = true; // The buffer with the colors changes
         S.notRendered();
         fullyOnscreen = false;
         vertexData.clear();
@@ -517,7 +517,7 @@ void V3dBezierTriangleWithCornerColors::QueueMesh(int imageWidth, int imageHeigh
         S.Onscreen = false;
         S.data.clear();
         S.transparent = transparent;
-        S.color = NULL;
+        S.color = true; // The buffer with the colors changes
         S.notRendered();
         fullyOnscreen = false;
         vertexData.clear();
@@ -883,10 +883,13 @@ void V3dStraightPlanarQuadWithCornerColors::QueueMesh(int imageWidth, int imageH
                      std::max(Max.getz(), (double)vertices[i].z));
     }
 
+    bool transparent = (drawMode == DRAWMODE_NORMAL && cornerColors[0].a + cornerColors[1].a +
+                        cornerColors[2].a + cornerColors[3].a < 4.0f);
+
     if (bbox2(Min, Max).offscreen()) {
         quadOnscreen = false;
         S.clear();
-        if (S_color) transparentData.renderCount = 0;
+        if (transparent) transparentData.renderCount = 0;
         else colorData.renderCount = 0;
         return;
     }
@@ -907,9 +910,6 @@ void V3dStraightPlanarQuadWithCornerColors::QueueMesh(int imageWidth, int imageH
         C.queue(edge3, straight, size3.length() / size2);
         return;
     }
-
-    bool transparent = (drawMode == DRAWMODE_NORMAL && cornerColors[0].a + cornerColors[1].a +
-                        cornerColors[2].a + cornerColors[3].a < 4.0f);
 
     // Fast path: fully onscreen — just re-append S to global buffer.
     if (!remesh && quadOnscreen && centerIndex == 0) {
@@ -1008,10 +1008,13 @@ void V3dStraightTriangleWithCornerColors::QueueMesh(int imageWidth, int imageHei
                      std::max(Max.getz(), (double)vertices[i].z));
     }
 
+    bool transparent = (drawMode == DRAWMODE_NORMAL && cornerColors[0].a +
+                        cornerColors[1].a + cornerColors[2].a < 3.0f);
+
     if (bbox2(Min, Max).offscreen()) {
         triOnscreen = false;
         S.clear();
-        if (S_color) transparentData.renderCount = 0;
+        if (transparent) transparentData.renderCount = 0;
         else colorData.renderCount = 0;
         return;
     }
@@ -1030,9 +1033,6 @@ void V3dStraightTriangleWithCornerColors::QueueMesh(int imageWidth, int imageHei
         C.queue(edge2, straight, size3.length() / size2);
         return;
     }
-
-    bool transparent = (drawMode == DRAWMODE_NORMAL && cornerColors[0].a +
-                        cornerColors[1].a + cornerColors[2].a < 3.0f);
 
     // Fast path: fully onscreen — just re-append S to global buffer.
     if (!remesh && triOnscreen && centerIndex == 0) {
@@ -2103,13 +2103,13 @@ void V3dBezierCurve::QueueMesh(int imageWidth, int imageHeight, triple sceneMinB
         fullyOnscreen = false;
         vertexData.clear();
         // Match Asymptote: C.notRendered() ensures upload gate fires when object comes back onscreen.
-        transparentData.renderCount = 0;
-        materialData.renderCount = 0;
+        camp::lineData.renderCount = 0;
         return;
     }
     
     if(!remesh && fullyOnscreen && centerIndex == 0) { // Fully onscreen; no need to re-render
-        materialData.extendMaterial(vertexData);
+        // Not the member of the same name
+        camp::lineData.extendMaterial(vertexData);
         return;
     }
 
@@ -2198,8 +2198,7 @@ void V3dLineSegment::QueueMesh(int imageWidth, int imageHeight, triple sceneMinB
         fullyOnscreen = false;
         vertexData.clear();
         // Match Asymptote: C.notRendered() ensures upload gate fires when object comes back onscreen.
-        transparentData.renderCount = 0;
-        materialData.renderCount = 0;
+        camp::lineData.renderCount = 0;
         return;
     }
 

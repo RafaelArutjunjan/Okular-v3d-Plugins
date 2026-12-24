@@ -542,6 +542,8 @@ void V3dFile::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, t
         size_t matBefore = materialData.materialVertices.size();
         size_t colBefore = colorData.colorVertices.size();
         size_t lineBefore = lineData.materialVertices.size();
+        size_t triangleBefore = triangleData.colorVertices.size();
+        size_t transparentBefore = transparentData.colorVertices.size();
 
         // Objects outside the view are culled before the billboard transform
         // below moves them, so cull those only against the whole image and not
@@ -558,20 +560,22 @@ void V3dFile::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, t
         if (ci > 0 && ci <= centers.size()) {
             glm::vec3 c = centers[ci - 1];
 
-            // Transform material vertices added by this object.
-            for (size_t i = matBefore; i < materialData.materialVertices.size(); ++i) {
-                materialData.materialVertices[i].position = billboardTransform(c, materialData.materialVertices[i].position);
-            }
-
-            // Transform color vertices added by this object.
-            for (size_t i = colBefore; i < colorData.colorVertices.size(); ++i) {
-                colorData.colorVertices[i].position = billboardTransform(c, colorData.colorVertices[i].position);
-            }
-
-            // Transform line/curve vertices added by this object.
-            for (size_t i = lineBefore; i < lineData.materialVertices.size(); ++i) {
-                lineData.materialVertices[i].position = billboardTransform(c, lineData.materialVertices[i].position);
-            }
+            // Turn the vertices added by this object. They differ from the last
+            // image, so they have to be uploaded again even if the object
+            // reused its triangles.
+            auto turn = [&](VertexBuffer& buffer, auto& vertices, size_t before) {
+                for (size_t i = before; i < vertices.size(); ++i) {
+                    vertices[i].position = billboardTransform(c, vertices[i].position);
+                }
+                if (vertices.size() > before) {
+                    buffer.renderCount = 0;
+                }
+            };
+            turn(materialData, materialData.materialVertices, matBefore);
+            turn(colorData, colorData.colorVertices, colBefore);
+            turn(lineData, lineData.materialVertices, lineBefore);
+            turn(triangleData, triangleData.colorVertices, triangleBefore);
+            turn(transparentData, transparentData.colorVertices, transparentBefore);
         }
     }
 
