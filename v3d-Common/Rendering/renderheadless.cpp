@@ -794,65 +794,67 @@ void HeadlessRenderer::createUniformBuffer() {
 }
 
 void HeadlessRenderer::createMaterialBuffer(const std::vector<GPUMaterial>& materials) {
-    // Guard: vkCreateBuffer with size==0 is invalid usage.
-    if (materials.empty()) {
-        std::cout << "v3d: no materials found, creating minimal buffer." << std::endl;
-        GPUMaterial emptyMat{};
-        createBuffer(
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            &materialBuffer, &materialBufferMemory, sizeof(GPUMaterial), &emptyMat);
-        VkDeviceSize size = sizeof(GPUMaterial);
-        vkMapMemory(device, materialBufferMemory, 0, size, 0, &materialBufferMapped);
-        return;
-    }
-
-    VkDeviceSize size = sizeof(GPUMaterial) * materials.size();
-
-    auto result = createBuffer(
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        &materialBuffer,
-        &materialBufferMemory,
-        size,
-        (void*)materials.data()
-    );
-
-	VK_CHECK_RESULT(result);
-
-	// Map the buffer for its whole lifetime so we can update via memcpy
-	vkMapMemory(device, materialBufferMemory, 0, size, 0, &materialBufferMapped);
+	createSceneBuffer(materials.data(), materials.size() * sizeof(GPUMaterial), sizeof(GPUMaterial),
+		materialBuffer, materialBufferMemory, materialBufferMapped, materialBufferSize);
 }
 
 void HeadlessRenderer::createLightBuffer(const std::vector<GPULight>& lights) {
-    // Guard: vkCreateBuffer with size==0 is invalid usage.
-    if (lights.empty()) {
-        std::cout << "v3d: no lights found, creating minimal buffer." << std::endl;
-        GPULight emptyLight{};
-        createBuffer(
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            &lightBuffer, &lightBufferMemory, sizeof(GPULight), &emptyLight);
-        VkDeviceSize size = sizeof(GPULight);
-        vkMapMemory(device, lightBufferMemory, 0, size, 0, &lightBufferMapped);
-        return;
-    }
+	createSceneBuffer(lights.data(), lights.size() * sizeof(GPULight), sizeof(GPULight),
+		lightBuffer, lightBufferMemory, lightBufferMapped, lightBufferSize);
+}
 
-    VkDeviceSize size = sizeof(GPULight) * lights.size();
+void HeadlessRenderer::createSceneBuffer(const void* data, VkDeviceSize dataSize, VkDeviceSize elementSize,
+                                         VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped, VkDeviceSize& size) {
+	// vkCreateBuffer with size==0 is invalid usage: a scene without elements
+	// gets a single zeroed one.
+	size = std::max(dataSize, elementSize);
 
-    auto result = createBuffer(
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        &lightBuffer,
-        &lightBufferMemory,
-        size,
-        (void*)lights.data()
-    );
-
-	VK_CHECK_RESULT(result);
+	VK_CHECK_RESULT(createBuffer(
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		&buffer, &memory, size));
 
 	// Map the buffer for its whole lifetime so we can update via memcpy
-	vkMapMemory(device, lightBufferMemory, 0, size, 0, &lightBufferMapped);
+	VK_CHECK_RESULT(vkMapMemory(device, memory, 0, size, 0, &mapped));
+
+	std::memset(mapped, 0, size);
+	if (dataSize > 0) {
+		std::memcpy(mapped, data, dataSize);
+	}
+}
+
+void HeadlessRenderer::destroySceneBuffer(VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped, VkDeviceSize& size) {
+	if (mapped) vkUnmapMemory(device, memory);
+	mapped = nullptr;
+	vkDestroyBuffer(device, buffer, nullptr);
+	buffer = VK_NULL_HANDLE;
+	vkFreeMemory(device, memory, nullptr);
+	memory = VK_NULL_HANDLE;
+	size = 0;
+}
+
+void HeadlessRenderer::updateSceneBuffers(const std::vector<GPUMaterial>& materials, const std::vector<GPULight>& lights) {
+	const VkDeviceSize materialBytes = materials.size() * sizeof(GPUMaterial);
+	const VkDeviceSize lightBytes = lights.size() * sizeof(GPULight);
+
+	if (materialBytes <= materialBufferSize && lightBytes <= lightBufferSize) {
+		// Clear the rest, which can hold data of another model.
+		auto upload = [](void* mapped, VkDeviceSize size, const void* data, VkDeviceSize dataSize) {
+			if (dataSize > 0) std::memcpy(mapped, data, dataSize);
+			std::memset(static_cast<char*>(mapped) + dataSize, 0, size - dataSize);
+		};
+		upload(materialBufferMapped, materialBufferSize, materials.data(), materialBytes);
+		upload(lightBufferMapped, lightBufferSize, lights.data(), lightBytes);
+		return;
+	}
+
+	// The buffers were made for a model with fewer materials or lights.
+	VK_CHECK_RESULT(vkDeviceWaitIdle(device));
+	destroySceneBuffer(materialBuffer, materialBufferMemory, materialBufferMapped, materialBufferSize);
+	destroySceneBuffer(lightBuffer, lightBufferMemory, lightBufferMapped, lightBufferSize);
+	createMaterialBuffer(materials);
+	createLightBuffer(lights);
+	writeSceneDescriptors();
 }
 
 void HeadlessRenderer::createDescriptorPool() {
@@ -912,6 +914,19 @@ void HeadlessRenderer::createDescirptorSets() {
 		descriptorWrite.descriptorCount = 1;
 		descriptorWrite.pBufferInfo = &bufferInfo;
 
+		vkUpdateDescriptorSets(device, 1, &descriptorWrite, 0, nullptr);
+	}
+
+	writeSceneDescriptors();
+
+	// IBL samplers (bindings 11-13) are always written: the images are either
+	// the loaded environment maps or the placeholders created in
+	// createIBLPlaceholders().
+	writeIBLDescriptors();
+}
+
+void HeadlessRenderer::writeSceneDescriptors() {
+	for (size_t i = 0; i < maxFramesInFlight; i++) {
 		VkDescriptorBufferInfo materialBufferInfo{};
 		materialBufferInfo.buffer = materialBuffer;
 		materialBufferInfo.offset = 0;
@@ -940,8 +955,7 @@ void HeadlessRenderer::createDescirptorSets() {
 		lightWrite.descriptorCount = 1;
 		lightWrite.pBufferInfo = &lightBufferInfo;
 
-		std::array<VkWriteDescriptorSet, 3> writes = {
-			descriptorWrite,
+		std::array<VkWriteDescriptorSet, 2> writes = {
 			materialWrite,
 			lightWrite
 		};
@@ -954,11 +968,6 @@ void HeadlessRenderer::createDescirptorSets() {
 			nullptr
 		);
 	}
-
-	// IBL samplers (bindings 11-13) are always written: the images are either
-	// the loaded environment maps or the placeholders created in
-	// createIBLPlaceholders().
-	writeIBLDescriptors();
 }
 
 void HeadlessRenderer::writeIBLDescriptors() {
@@ -3801,6 +3810,31 @@ void HeadlessRenderer::uploadToPersistentBuffer(
 		needsFullRecreate = true;
 	}
 
+	std::vector<GPUMaterial> gpuMaterials;
+	gpuMaterials.reserve(materials.size());
+	for (const auto& mat : materials) {
+		GPUMaterial gpuMaterial{};
+		gpuMaterial.diffuse    = glm::vec4{ mat.diffuse.r, mat.diffuse.g, mat.diffuse.b, mat.diffuse.a };
+		gpuMaterial.emissive   = mat.emissive;
+		gpuMaterial.specular   = mat.specular;
+		gpuMaterial.parameters = glm::vec4(
+			mat.shininess,   // roughness
+			mat.metallic,    // metallic
+			mat.fresnel0,    // fresnel
+			mat.lightOn      // lightOn flag
+		);
+		gpuMaterials.push_back(gpuMaterial);
+	}
+
+	std::vector<GPULight> gpuLights;
+	gpuLights.reserve(lights.size());
+	for (const auto& l : lights) {
+		GPULight gpuLight{};
+		gpuLight.direction = glm::vec4{ l.direction.x, l.direction.y, l.direction.z, 0.0f };
+		gpuLight.color = glm::vec4{ l.color.r, l.color.g, l.color.b, 1.0f };
+		gpuLights.push_back(gpuLight);
+	}
+
 	// If ONLY draw mode changed, do lightweight pipeline recreation.
 	// Matches vkrender.cc: cycleMode -> recreatePipeline=true -> createGraphicsPipelines()
 	// which destroys/recreates ALL VkPipeline objects only; attachments, descriptor
@@ -3820,15 +3854,8 @@ void HeadlessRenderer::uploadToPersistentBuffer(
 			vkDestroyBuffer(device, uniformBuffer, nullptr);
 			vkFreeMemory(device, uniformBufferMemory, nullptr);
 
-			if (materialBufferMapped) vkUnmapMemory(device, materialBufferMemory);
-			materialBufferMapped = nullptr;
-			vkDestroyBuffer(device, materialBuffer, nullptr);
-			vkFreeMemory(device, materialBufferMemory, nullptr);
-
-			if (lightBufferMapped) vkUnmapMemory(device, lightBufferMemory);
-			lightBufferMapped = nullptr;
-			vkDestroyBuffer(device, lightBuffer, nullptr);
-			vkFreeMemory(device, lightBufferMemory, nullptr);
+			destroySceneBuffer(materialBuffer, materialBufferMemory, materialBufferMapped, materialBufferSize);
+			destroySceneBuffer(lightBuffer, lightBufferMemory, lightBufferMapped, lightBufferSize);
 
 			vkDestroyDescriptorPool(device, descriptorPool, nullptr);
 			vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
@@ -3888,34 +3915,7 @@ void HeadlessRenderer::uploadToPersistentBuffer(
 		// the new buffer, leaving the shader with a zero projection matrix -> all
 		// vertices clipped -> blank (background-only) image.
 		cachedUbo = UniformBufferObject{ };
-		// TODO potentially move
-		std::vector<GPUMaterial> mats(materials.size());
-		int i = 0;
-		for (auto& mat : materials) {
-			mats[i].diffuse = glm::vec4{ mat.diffuse.r, mat.diffuse.g, mat.diffuse.b, mat.diffuse.a };
-
-			mats[i].emissive   = mat.emissive;
-			mats[i].specular   = mat.specular;
-			mats[i].parameters = glm::vec4(
-				mat.shininess,   // roughness
-				mat.metallic,    // metallic
-				mat.fresnel0,    // fresnel
-				mat.lightOn   // lightOn flag (was incorrectly derived from pipelineMode)
-			);
-			++i;
-		}
-
-		createMaterialBuffer(mats);
-
-		std::vector<GPULight> gpuLights;
-		gpuLights.reserve(lights.size());
-		for (const auto& l : lights) {
-			GPULight gpuLight{};
-			gpuLight.direction = glm::vec4{ l.direction.x, l.direction.y, l.direction.z, 0.0f };
-			gpuLight.color = glm::vec4{ l.color.r, l.color.g, l.color.b, 1.0f };
-			gpuLights.push_back(gpuLight);
-		}
-
+		createMaterialBuffer(gpuMaterials);
 		createLightBuffer(gpuLights);
 
 		createDescriptorPool();
@@ -3994,47 +3994,9 @@ void HeadlessRenderer::uploadToPersistentBuffer(
 		cachedUbo = ubo;
 	}
 
-	// Update material and light buffers via mapped memory instead of
-	// destroying + recreating.  Multiple models share a single HeadlessRenderer
-	// instance; if the target size hasn't changed the recreation block above is
-	// skipped, but each model can have its own materials and lighting.  Using
-	// Update material and light buffers via mapped memory every frame.
 	// Multiple models share a single HeadlessRenderer; each can have its own
-	// materials and lighting.  The GPU buffer must be refreshed before drawing,
-	// even after pipeline recreation (recreatedResources=true), otherwise the
-	// first frame renders with stale/zero material data.
-	if (initialized) {
-		std::vector<GPUMaterial> mats(materials.size());
-		for (size_t i = 0; i < materials.size(); ++i) {
-			mats[i].diffuse    = glm::vec4{ materials[i].diffuse.r, materials[i].diffuse.g, materials[i].diffuse.b, materials[i].diffuse.a };
-			mats[i].emissive   = materials[i].emissive;
-			mats[i].specular   = materials[i].specular;
-			mats[i].parameters = glm::vec4(
-				materials[i].shininess,
-				materials[i].metallic,
-				materials[i].fresnel0,
-				materials[i].lightOn
-			);
-		}
-		VkDeviceSize matSize = mats.empty() ? sizeof(GPUMaterial) : sizeof(GPUMaterial) * mats.size();
-		if (materialBufferMapped) {
-			if (mats.empty()) {
-				std::memset(materialBufferMapped, 0, matSize);
-			} else {
-				std::memcpy(materialBufferMapped, mats.data(), matSize);
-			}
-		}
-
-		GPULight gpuLight{};
-		if (!lights.empty()) {
-			gpuLight.direction = glm::vec4{ lights[0].direction.x, lights[0].direction.y, lights[0].direction.z, 0.0f };
-			gpuLight.color     = glm::vec4{ lights[0].color.r, lights[0].color.g, lights[0].color.b, 1.0f };
-		}
-		if (lightBufferMapped) {
-			std::memcpy(lightBufferMapped, &gpuLight, sizeof(GPULight));
-		}
-	}
-
+	// materials and lights, so update both every frame.
+	updateSceneBuffers(gpuMaterials, gpuLights);
 
 	// Matches Asymptote prepareScene(): setOpaque() called above after QueueMesh.
 	bool hasTransparency = !Opaque;

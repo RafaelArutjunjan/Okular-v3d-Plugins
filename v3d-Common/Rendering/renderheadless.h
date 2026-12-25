@@ -271,13 +271,15 @@ public:
 	VkDeviceMemory uniformBufferMemory;
 	void* uniformBufferMapped{ nullptr };
 
-	VkBuffer materialBuffer;
-	VkDeviceMemory materialBufferMemory;
+	VkBuffer materialBuffer{ VK_NULL_HANDLE };
+	VkDeviceMemory materialBufferMemory{ VK_NULL_HANDLE };
 	void* materialBufferMapped{ nullptr };
+	VkDeviceSize materialBufferSize{ 0 };
 
-	VkBuffer lightBuffer;
-	VkDeviceMemory lightBufferMemory;
+	VkBuffer lightBuffer{ VK_NULL_HANDLE };
+	VkDeviceMemory lightBufferMemory{ VK_NULL_HANDLE };
 	void* lightBufferMapped{ nullptr };
+	VkDeviceSize lightBufferSize{ 0 };
 
 	VkDescriptorPool descriptorPool;
 	std::vector<VkDescriptorSet> descriptorSets;
@@ -444,6 +446,14 @@ private:
 	void createUniformBuffer();
 	void createMaterialBuffer(const std::vector<GPUMaterial>& materials);
 	void createLightBuffer(const std::vector<GPULight>& lights);
+	// The material and light buffers: storage buffers that stay mapped.
+	void createSceneBuffer(const void* data, VkDeviceSize dataSize, VkDeviceSize elementSize,
+	                       VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped, VkDeviceSize& size);
+	void destroySceneBuffer(VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped, VkDeviceSize& size);
+	// Upload the materials and lights of the current model, in larger buffers
+	// if they do not fit. No frame may be in flight.
+	void updateSceneBuffers(const std::vector<GPUMaterial>& materials, const std::vector<GPULight>& lights);
+	void writeSceneDescriptors();
 	void createDescriptorPool();
 	void createDescirptorSets();
 	bool createAttachments(VkFormat colorFormat, VkFormat depthFormat, int targetWidth, int targetHeight);
