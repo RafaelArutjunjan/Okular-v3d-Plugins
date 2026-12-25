@@ -1480,6 +1480,12 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
     // v3d: background cache, see m_BackgroundCache
     const bool bgCacheable = !request->isTile();
     BackgroundKey bgKey{ page->number(), request->width(), request->height(), (int)page->rotation() };
+    // Thumbnails of v3d pages: rotating a model cancels them on every frame,
+    // and Okular then requests them again. If they were aborted, they would
+    // never get into the cache, and each frame would wait for poppler, which
+    // takes over a second if the PDF has a large preview picture of the model.
+    // So render them to the end once.
+    const bool v3dThumbnail = bgCacheable && (request->priority() == THUMBNAILS_PRIO || request->priority() == THUMBNAILS_PRELOAD_PRIO) && !modelManager.ModelBoundsSnapshot((size_t)page->number()).empty();
     bool bgHit = false;
     QImage img;
     if (bgCacheable) {
@@ -1503,6 +1509,8 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
                 RenderImagePayload payload(this, request);
                 img = p->renderToImage(fakeDpiX, fakeDpiY, rect.x(), rect.y(), rect.width(), rect.height(), Poppler::Page::Rotate0, nullptr, nullptr, shouldAbortRenderCallback, QVariant::fromValue(&payload));
             }
+        } else if (v3dThumbnail) {
+            img = p->renderToImage(fakeDpiX, fakeDpiY);
         } else {
             if (request->partialUpdatesWanted()) {
                 RenderImagePayload payload(this, request);
@@ -1515,7 +1523,7 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
     }
     // v3d: store the fresh background for the next same (page, size, rotation)
     // request; bounded to 8 entries (clear-all on overflow)
-    if (bgCacheable && p && !img.isNull() && !bgHit && !request->shouldAbortRender()) {
+    if (bgCacheable && p && !img.isNull() && !bgHit && (v3dThumbnail || !request->shouldAbortRender())) {
         if (m_BackgroundCache.size() >= 8) {
             m_BackgroundCache.clear();
         }

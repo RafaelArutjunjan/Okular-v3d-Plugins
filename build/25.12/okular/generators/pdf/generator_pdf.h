@@ -265,6 +265,8 @@ private:
     // after, never before, userMutex()).
     QMutex m_CacheMutex;
     QImage cacheLookup(const BackgroundKey &key);
+    // The largest cached background of the whole page, scaled to the size in `key`.
+    QImage cacheLookupScaled(const BackgroundKey &key);
     void cacheStore(const BackgroundKey &key, const QImage &image);
     static quint64 visibilitySignature(const QList<bool> &visible);
 

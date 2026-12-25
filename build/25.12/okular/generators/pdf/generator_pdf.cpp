@@ -1483,10 +1483,41 @@ QImage PDFGenerator::cacheLookup(const BackgroundKey &key)
 {
     QMutexLocker locker(&m_CacheMutex);
     if (!key.tile.isNull()) {
-        return m_TileBackground.key == key ? m_TileBackground.image : QImage();
+        BackgroundKey larger = key;
+        larger.tile = m_TileBackground.key.tile;
+        if (!(m_TileBackground.key == larger) || !larger.tile.contains(key.tile)) {
+            return QImage();
+        }
+        // While a model is rotated, only the part of the page on screen is
+        // requested, and the larger tile again afterwards. Cut that part out,
+        // so that poppler does not have to render either of them again.
+        return larger.tile == key.tile ? m_TileBackground.image : m_TileBackground.image.copy(key.tile.translated(-larger.tile.topLeft()));
     }
     const QImage *hit = m_BackgroundCache.object(key);
     return hit != nullptr ? *hit : QImage();
+}
+
+QImage PDFGenerator::cacheLookupScaled(const BackgroundKey &key)
+{
+    QImage largest;
+    {
+        QMutexLocker locker(&m_CacheMutex);
+        const auto consider = [&](const BackgroundKey &other, const QImage &image) {
+            const bool samePage = other.page == key.page && other.rotation == key.rotation && other.stateSig == key.stateSig && other.generation == key.generation;
+            const bool wholePage = image.width() >= other.width && image.height() >= other.height;
+            if (samePage && wholePage && image.width() >= key.width && image.width() > largest.width()) {
+                largest = image;
+            }
+        };
+        consider(m_TileBackground.key, m_TileBackground.image);
+        const QList<BackgroundKey> keys = m_BackgroundCache.keys();
+        for (const BackgroundKey &other : keys) {
+            if (const QImage *image = m_BackgroundCache.object(other)) {
+                consider(other, *image);
+            }
+        }
+    }
+    return largest.isNull() ? QImage() : largest.scaled(key.width, key.height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
 void PDFGenerator::cacheStore(const BackgroundKey &key, const QImage &image)
@@ -1735,12 +1766,25 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
     // would serve stale output after layer toggles or form edits).
     bool bgCacheable = false;
     const BackgroundKey bgKey = backgroundKeyFor(request, bgCacheable);
+    // Thumbnails of v3d pages: rotating a model cancels them on every frame,
+    // and Okular then requests them again. If they were aborted, they would
+    // never get into the cache, and each frame would wait for poppler, which
+    // takes over a second if the PDF has a large preview picture of the model.
+    // So scale down the background that is already there, or render to the end
+    // once.
+    const bool isThumbnailRequest = (request->priority() == THUMBNAILS_PRIO || request->priority() == THUMBNAILS_PRELOAD_PRIO);
+    const bool v3dThumbnail = bgCacheable && isThumbnailRequest && bgKey.stateSig == 0 && !request->isTile();
     bool bgHit = false;
     QImage img;
     if (bgCacheable) {
         img = cacheLookup(bgKey); // implicitly shared, no pixel copy
+        if (img.isNull() && v3dThumbnail) {
+            img = cacheLookupScaled(bgKey);
+            if (!img.isNull()) {
+                cacheStore(bgKey, img);
+            }
+        }
         bgHit = !img.isNull();
-        const bool isThumbnailRequest = (request->priority() == THUMBNAILS_PRIO || request->priority() == THUMBNAILS_PRELOAD_PRIO);
         if (bgKey.stateSig != 0 && !isThumbnailRequest) {
             schedulePrewarm(request, fakeDpiX, fakeDpiY);
         }
@@ -1759,6 +1803,8 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
                 RenderImagePayload payload(this, request);
                 img = p->renderToImage(fakeDpiX, fakeDpiY, rect.x(), rect.y(), rect.width(), rect.height(), Poppler::Page::Rotate0, nullptr, nullptr, shouldAbortRenderCallback, QVariant::fromValue(&payload));
             }
+        } else if (v3dThumbnail) {
+            img = p->renderToImage(fakeDpiX, fakeDpiY);
         } else {
             if (request->partialUpdatesWanted()) {
                 RenderImagePayload payload(this, request);
@@ -1773,7 +1819,7 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
     // The state is re-read after rendering: JavaScript runs on the GUI thread
     // and may have switched frames while poppler was drawing, in which case
     // the image does not belong under the key computed before.
-    if (bgCacheable && p && !img.isNull() && !bgHit && !request->shouldAbortRender()) {
+    if (bgCacheable && p && !img.isNull() && !bgHit && (v3dThumbnail || !request->shouldAbortRender())) {
         bool stillCacheable = false;
         if (backgroundKeyFor(request, stillCacheable) == bgKey && stillCacheable) {
             cacheStore(bgKey, img);
