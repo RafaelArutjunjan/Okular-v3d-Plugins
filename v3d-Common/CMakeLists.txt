@@ -8,6 +8,7 @@ add_library(v3dCommon SHARED
     V3dFile/V3dHeaderInfo.cpp
     Prc/PrcBitStream.cpp
     Prc/PrcDocument.cpp
+    Prc/PrcPatches.cpp
     Prc/PrcScene.cpp
     Prc/Pdf3dView.cpp
     Utility/ProtectedFunctionCaller.cpp

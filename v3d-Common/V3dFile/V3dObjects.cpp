@@ -363,6 +363,20 @@ V3dBezierPatchWithCornerColors::V3dBezierPatchWithCornerColors(
         computeBezierPatchBounds(Controls, V3dObject::Min, V3dObject::Max);
     }
 
+V3dBezierPatchWithCornerColors::V3dBezierPatchWithCornerColors(std::array<TRIPLE, 16> controlPoints, UINT centerIndex, UINT materialIndex, std::array<RGBA, 4> cornerColors)
+    : V3dObject{ ObjectTypes::BEZIER_PATCH_COLOR }
+    , controlPoints{ controlPoints }
+    , centerIndex{ centerIndex }
+    , materialIndex{ materialIndex }
+    , cornerColors{ cornerColors } {
+        V3dObject::centerIndex = centerIndex;
+        // Compute tight bounds at construction time (matches drawsurface.cc).
+        triple Controls[16];
+        for (int i = 0; i < 16; ++i)
+            Controls[i] = triple(controlPoints[i].x, controlPoints[i].y, controlPoints[i].z);
+        computeBezierPatchBounds(Controls, V3dObject::Min, V3dObject::Max);
+    }
+
 void V3dBezierPatchWithCornerColors::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) {
     camp::materialIndex = materialIndex;
     if(drawMode == DRAWMODE_OUTLINE) {

@@ -130,6 +130,7 @@ public:
     V3dBezierPatchWithCornerColors(
         xdr::ixstream& xdrFile, 
         V3D_BOOL doublePrecision);
+    V3dBezierPatchWithCornerColors(std::array<TRIPLE, 16> controlPoints, UINT centerIndex, UINT materialIndex, std::array<RGBA, 4> cornerColors);
     ~V3dBezierPatchWithCornerColors() override = default;
 
     void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) override;

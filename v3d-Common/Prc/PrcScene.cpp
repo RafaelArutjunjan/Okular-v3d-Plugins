@@ -2,6 +2,7 @@
 
 #include "PrcBitStream.h"
 #include "PrcDocument.h"
+#include "PrcPatches.h"
 
 #include <algorithm>
 #include <cmath>
@@ -165,11 +166,6 @@ int arcPieces(double angle) { return std::clamp(static_cast<int>(std::ceil(std::
 
 constexpr uint32_t noCenter = 0;
 
-struct Patch {
-    std::array<dvec3, 16> points;
-    uint32_t material, center;
-};
-
 struct Curve {
     std::array<dvec3, 4> points;
     uint32_t material, center;
@@ -214,7 +210,7 @@ public:
     // Calls the function with every point
     template <typename F>
     void forEachPoint(F&& f) const {
-        for (const Patch& patch : patches)
+        for (const PrcPatch& patch : patches)
             for (const dvec3& p : patch.points)
                 f(p);
         for (const Curve& curve : curves)
@@ -230,7 +226,7 @@ public:
                 f(p);
     }
 
-    std::vector<Patch> patches;
+    std::vector<PrcPatch> patches;
     std::vector<Curve> curves;
     std::vector<Line> lines;
     std::vector<Point> points;
@@ -513,7 +509,7 @@ private:
 
         for (int i = 0; i < nu; ++i) {
             for (int j = 0; j < nv; ++j) {
-                Patch patch{ { }, mat, center };
+                PrcPatch patch{ { }, mat, center };
                 for (int a = 0; a < 2; ++a) {
                     for (int b = 0; b < 2; ++b) {
                         const Corner& c = corners[(i + a) * (nv + 1) + j + b];
@@ -530,7 +526,7 @@ private:
         }
     }
 
-    void addPatch(Patch patch, const dmat4& m) {
+    void addPatch(PrcPatch patch, const dmat4& m) {
         for (dvec3& p : patch.points) {
             p = transformed(m, p);
             if (!isFinite(p))
@@ -660,7 +656,7 @@ private:
                         for (std::size_t j = 0; j < 4; ++j)
                             wide[4 * i + j] = dvec4(row[j], 1.0);
                     }
-                    Patch patch{ { }, mat, center };
+                    PrcPatch patch{ { }, mat, center };
                     for (std::size_t j = 0; j < 4; ++j) {
                         const auto column = elevated(&wide[j], s.degreeU, 4);
                         for (std::size_t i = 0; i < 4; ++i)
@@ -855,6 +851,7 @@ std::unique_ptr<V3dFile> loadPrc(const uint8_t* data, std::size_t size, const Pd
     scene.forEachPoint([&](const dvec3& p) { box.add(p); });
     const dvec3 middle = 0.5 * (box.min + box.max);
     const double radius = std::max(0.5 * glm::length(box.max - box.min), 1e-6);
+    joinPatches(scene.patches, scene.materials, radius);
 
     dmat4 worldToEye;
     double distance = 0.0;
@@ -927,18 +924,49 @@ std::unique_ptr<V3dFile> loadPrc(const uint8_t* data, std::size_t size, const Pd
     header.minBound.y = -header.maxBound.y;
 
     // The default light of Asymptote. Like the headlamp in the PDF, it moves with
-    // the camera, but comes from the side. Models look the same as in v3d files.
-    if (!view || view->lights)
-        header.lights.push_back({ { std::sin(glm::radians(42.0)) * std::cos(glm::radians(48.0)), std::sin(glm::radians(42.0)) * std::sin(glm::radians(48.0)), std::cos(glm::radians(42.0)) }, { 1.0f, 1.0f, 1.0f } });
+    // the camera, but comes from the side. The sides facing away from it would be
+    // black, so a part of the light comes from everywhere in front of the scene.
+    // Together, they are about as bright as the light of Asymptote alone.
+    if (!view || view->lights) {
+        constexpr double direct = 0.45, ambient = 0.6;
+        const auto light = [&](const dvec3& direction, double brightness) {
+            const float b = static_cast<float>(brightness);
+            header.lights.push_back({ { direction.x, direction.y, direction.z }, { b, b, b } });
+        };
+        const double theta = glm::radians(42.0), phi = glm::radians(48.0);
+        light({ std::sin(theta) * std::cos(phi), std::sin(theta) * std::sin(phi), std::cos(theta) }, direct);
+
+        // Evenly distributed on the hemisphere. A surface that faces the camera
+        // gets half of the sum of their brightness. They are brighter at the top
+        // left, so that all visible sides of a cube look different.
+        const dvec3 bright{ -0.5, std::sqrt(0.75), 0.0 };
+        constexpr int count = 24;
+        for (int i = 0; i < count; ++i) {
+            const double z = (i + 0.5) / count, r = std::sqrt(1.0 - z * z), angle = i * pi * (3.0 - std::sqrt(5.0));
+            // Every light would be visible as a highlight on shiny surfaces. In
+            // the shader, the diffuse light is proportional to the length of the
+            // direction, but highlights are not. So they disappear for a long
+            // direction with a dark color. The shader then also removes a part of
+            // the diffuse light (Fresnel), which is added here again.
+            constexpr double length = 1000.0;
+            const double fresnel = std::pow(1.0 - z, 5.0);
+            const dvec3 direction{ r * std::cos(angle), r * std::sin(angle), z };
+            const double brightness = 2.0 * ambient / count * (1.0 + 0.4 * glm::dot(direction, bright));
+            light(length * direction, brightness / length / (1.0 - fresnel));
+        }
+    }
 
     // Move everything in front of the eye
     file->materials = std::move(scene.materials);
     for (const dvec3& p : scene.centers)
         file->centers.push_back(transformed(worldToEye, p));
-    for (const Patch& patch : scene.patches) {
+    for (const PrcPatch& patch : scene.patches) {
         std::array<TRIPLE, 16> p;
         std::transform(patch.points.begin(), patch.points.end(), p.begin(), [&](const dvec3& q) { return transformed(worldToEye, q); });
-        file->objects.push_back(std::make_unique<V3dBezierPatch>(p, patch.center, patch.material));
+        if (patch.colors)
+            file->objects.push_back(std::make_unique<V3dBezierPatchWithCornerColors>(p, patch.center, patch.material, *patch.colors));
+        else
+            file->objects.push_back(std::make_unique<V3dBezierPatch>(p, patch.center, patch.material));
     }
     for (const Curve& curve : scene.curves) {
         std::array<TRIPLE, 4> p;
