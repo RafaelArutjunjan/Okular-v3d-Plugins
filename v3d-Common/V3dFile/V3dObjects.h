@@ -9,6 +9,7 @@
 #include "V3dObject.h"
 #include "xstream.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 #include <memory>
@@ -285,63 +286,85 @@ public:
     UINT materialIndex{ 0 };
 };
 
-class V3dSphere : public V3dObject {
+// An object that is drawn as several Bezier patches or triangles. Their
+// triangles are kept together, and reused while the whole object is in the view.
+class V3dPrimitive : public V3dObject {
+public:
+    using V3dObject::V3dObject;
+
+    void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) final;
+
+protected:
+    // Pass each part of the object to queue.
+    using QueuePart = std::function<void(V3dObject& part)>;
+    virtual void QueueParts(const QueuePart& queue) = 0;
+
+private:
+    // The triangles of all parts, by the global buffer that they belong to.
+    VertexBuffer materialMesh;
+    VertexBuffer transparentMesh;
+    VertexBuffer lineMesh;
+    bool hasBounds{ false };    // Min and Max are known
+};
+
+class V3dSphere : public V3dPrimitive {
 public:
     V3dSphere(
         xdr::ixstream& xdrFile, 
         V3D_BOOL doublePrecision);
     ~V3dSphere() override = default;
 
-    void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) override;
-
     TRIPLE center;
     REAL radius;
     UINT centerIndex{ 0 };
     UINT materialIndex{ 0 };
+
+protected:
+    void QueueParts(const QueuePart& queue) override;
 };
 
-class V3dHemiSphere : public V3dObject {
+class V3dHemiSphere : public V3dPrimitive {
 public:
     V3dHemiSphere(
         xdr::ixstream& xdrFile, 
         V3D_BOOL doublePrecision);
     ~V3dHemiSphere() override = default;
 
-    void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) override;
-
     TRIPLE center;
     REAL radius;
     UINT centerIndex{ 0 };
     UINT materialIndex{ 0 };
     REAL polarAngle;
     REAL azimuthalAngle;
+
+protected:
+    void QueueParts(const QueuePart& queue) override;
 };
 
-class V3dDisk : public V3dObject {
+class V3dDisk : public V3dPrimitive {
 public:
     V3dDisk(
         xdr::ixstream& xdrFile, 
         V3D_BOOL doublePrecision);
     ~V3dDisk() override = default;
 
-    void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) override;
-
     TRIPLE center;
     REAL radius;
     UINT centerIndex{ 0 };
     UINT materialIndex{ 0 };
     REAL polarAngle;
     REAL azimuthalAngle;
+
+protected:
+    void QueueParts(const QueuePart& queue) override;
 };
 
-class V3dCylinder : public V3dObject {
+class V3dCylinder : public V3dPrimitive {
 public:
     V3dCylinder(
         xdr::ixstream& xdrFile, 
         V3D_BOOL doublePrecision);
     ~V3dCylinder() override = default;
-
-    void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) override;
 
     TRIPLE center;
     REAL radius;
@@ -351,22 +374,26 @@ public:
     REAL polarAngle;
     REAL azimuthalAngle;
     V3D_BOOL core;
+
+protected:
+    void QueueParts(const QueuePart& queue) override;
 };
 
-class V3dTube : public V3dObject {
+class V3dTube : public V3dPrimitive {
 public:
     V3dTube(
         xdr::ixstream& xdrFile, 
         V3D_BOOL doublePrecision);
     ~V3dTube() override = default;
 
-    void QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) override;
-
     std::array<TRIPLE, 4> controlPoints;
     REAL width;
     UINT centerIndex{ 0 };
     UINT materialIndex{ 0 };
     V3D_BOOL core;
+
+protected:
+    void QueueParts(const QueuePart& queue) override;
 };
 
 class V3dBezierCurve : public V3dObject {

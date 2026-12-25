@@ -1535,10 +1535,81 @@ static const std::vector<std::array<TRIPLE,10>>& getSphereOctant() {
     return octant;
 }
 
+// Copy the part of a global buffer that was added after it had the given sizes.
+static void copyAdded(const VertexBuffer& buffer, size_t vertices, size_t indices, bool color, VertexBuffer& mesh) {
+    mesh.clear();
+    if (color) {
+        mesh.colorVertices.assign(buffer.colorVertices.begin() + vertices, buffer.colorVertices.end());
+    } else {
+        mesh.materialVertices.assign(buffer.materialVertices.begin() + vertices, buffer.materialVertices.end());
+    }
+    mesh.indices.reserve(buffer.indices.size() - indices);
+    for (size_t i = indices; i < buffer.indices.size(); ++i) {
+        mesh.indices.push_back(buffer.indices[i] - static_cast<std::uint32_t>(vertices));
+    }
+}
+
+void V3dPrimitive::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) {
+    // The members of the same name are not used.
+    VertexBuffer& lineData = camp::lineData;
+
+    // As for the other objects: drop the triangles of an object outside of the
+    // view, and make sure that the buffers without them are uploaded.
+    if (hasBounds && bbox2(Min, Max).offscreen()) {
+        fullyOnscreen = false;
+        materialMesh.clear();
+        transparentMesh.clear();
+        lineMesh.clear();
+        materialData.renderCount = 0;
+        transparentData.renderCount = 0;
+        lineData.renderCount = 0;
+        return;
+    }
+
+    if (!remesh && fullyOnscreen) {
+        materialData.extendMaterial(materialMesh);
+        transparentData.extendColor(transparentMesh);
+        lineData.extendMaterial(lineMesh);
+        return;
+    }
+
+    const size_t materialVertices = materialData.materialVertices.size(), materialIndices = materialData.indices.size();
+    const size_t transparentVertices = transparentData.colorVertices.size(), transparentIndices = transparentData.indices.size();
+    const size_t lineVertices = lineData.materialVertices.size(), lineIndices = lineData.indices.size();
+
+    bool partsOnscreen = true;
+    QueueParts([&](V3dObject& part) {
+        part.QueueMesh(imageWidth, imageHeight, sceneMinBound, sceneMaxBound, true, orthographic, drawMode);
+        partsOnscreen = partsOnscreen && part.fullyOnscreen;
+
+        if (!hasBounds) {
+            Min = part.Min;
+            Max = part.Max;
+            hasBounds = true;
+        } else {
+            Min = triple(min(Min.getx(), part.Min.getx()), min(Min.gety(), part.Min.gety()), min(Min.getz(), part.Min.getz()));
+            Max = triple(max(Max.getx(), part.Max.getx()), max(Max.gety(), part.Max.gety()), max(Max.getz(), part.Max.getz()));
+        }
+    });
+
+    // Triangles outside of the view are left out, so they can only be reused if
+    // there were none.
+    fullyOnscreen = partsOnscreen;
+    if (fullyOnscreen) {
+        copyAdded(materialData, materialVertices, materialIndices, false, materialMesh);
+        copyAdded(transparentData, transparentVertices, transparentIndices, true, transparentMesh);
+        copyAdded(lineData, lineVertices, lineIndices, false, lineMesh);
+    } else {
+        materialMesh.clear();
+        transparentMesh.clear();
+        lineMesh.clear();
+    }
+}
+
 V3dSphere::V3dSphere(
     xdr::ixstream& xdrFile, 
     V3D_BOOL doublePrecision)
-    : V3dObject{ ObjectTypes::SPHERE } { 
+    : V3dPrimitive{ ObjectTypes::SPHERE } { 
         center.x = readReal(xdrFile, doublePrecision);
         center.y = readReal(xdrFile, doublePrecision);
         center.z = readReal(xdrFile, doublePrecision);
@@ -1554,17 +1625,10 @@ void sphere(
     triple center,
     double r,
     triple* dir,
-    int imageWidth,
-    int imageHeight,
-    triple sceneMinBound,
-    triple sceneMaxBound,
-    bool remesh,
-    bool orthographic,
-    DrawMode drawMode,
+    const std::function<void(V3dObject&)>& queue,
     UINT centerIndex,
     UINT materialIndex
 ) {
-    (void)remesh;
     // Cached first-octant triangles (16 Bezier triangles, depth=2).
     const auto& octantTriangles = getSphereOctant();
 
@@ -1594,28 +1658,25 @@ void sphere(
                         p[i] = t(TRIPLE(rx*tri[i].x, ry*tri[i].y, rz*tri[i].z));
                     }
                     V3dBezierTriangle triangle{p, centerIndex, materialIndex};
-                    triangle.QueueMesh(imageWidth, imageHeight, sceneMinBound,
-                                       sceneMaxBound, true, orthographic, drawMode);
+                    queue(triangle);
                 }
             }
         }
     }
 }
 
-void V3dSphere::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) {
-    camp::materialIndex = materialIndex;
-
+void V3dSphere::QueueParts(const QueuePart& queue) {
     triple* dir = nullptr;
     double r = radius;
     
-    sphere(center, r, dir, imageWidth, imageHeight, sceneMinBound, sceneMaxBound, remesh, orthographic, drawMode, centerIndex, materialIndex);
+    sphere(center, r, dir, queue, centerIndex, materialIndex);
 }
 
 
 V3dHemiSphere::V3dHemiSphere(
     xdr::ixstream& xdrFile, 
     V3D_BOOL doublePrecision)
-    : V3dObject{ ObjectTypes::HALF_SPHERE } { 
+    : V3dPrimitive{ ObjectTypes::HALF_SPHERE } { 
         center.x = readReal(xdrFile, doublePrecision);
         center.y = readReal(xdrFile, doublePrecision);
         center.z = readReal(xdrFile, doublePrecision);
@@ -1631,13 +1692,11 @@ V3dHemiSphere::V3dHemiSphere(
 
     }
 
-void V3dHemiSphere::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) {
-    camp::materialIndex = materialIndex;
-
+void V3dHemiSphere::QueueParts(const QueuePart& queue) {
     triple direction{ polarAngle, azimuthalAngle, 0.0 };
     double r = radius;
     
-    sphere(center, r, &direction, imageWidth, imageHeight, sceneMinBound, sceneMaxBound, remesh, orthographic, drawMode, centerIndex, materialIndex);
+    sphere(center, r, &direction, queue, centerIndex, materialIndex);
 }
 
 void disk(
@@ -1647,15 +1706,9 @@ void disk(
     UINT materialIndex,
     triple* dir,
     bool core,
-    int imageWidth, 
-    int imageHeight, 
-    triple sceneMinBound, 
-    triple sceneMaxBound, 
-    bool remesh,
-    bool orthographic,
-    DrawMode drawMode
+    const std::function<void(V3dObject&)>& queue
 ) {
-    (void)core; (void)remesh;
+    (void)core;
     double a = 4.0/3.0*(std::sqrt(2.0)-1.0);
     double b=1.0-2.0*a/3.0;
 
@@ -1693,14 +1746,14 @@ void disk(
     };
 
     V3dBezierPatch patch{ TPatch(unitdisk), centerIndex, materialIndex };
-    patch.QueueMesh(imageWidth, imageHeight, sceneMinBound, sceneMaxBound, true, orthographic, drawMode);
+    queue(patch);
 }
 
 
 V3dDisk::V3dDisk(
     xdr::ixstream& xdrFile, 
     V3D_BOOL doublePrecision)
-    : V3dObject{ ObjectTypes::DISK } { 
+    : V3dPrimitive{ ObjectTypes::DISK } { 
         center.x = readReal(xdrFile, doublePrecision);
         center.y = readReal(xdrFile, doublePrecision);
         center.z = readReal(xdrFile, doublePrecision);
@@ -1715,12 +1768,10 @@ V3dDisk::V3dDisk(
         azimuthalAngle = readReal(xdrFile, doublePrecision);
     }
 
-void V3dDisk::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) {
-    camp::materialIndex = materialIndex;
-
+void V3dDisk::QueueParts(const QueuePart& queue) {
     triple direction{ polarAngle, azimuthalAngle, 0.0 };
 
-    disk(center, radius, centerIndex, materialIndex, &direction, false, imageWidth, imageHeight, sceneMinBound, sceneMaxBound, remesh, orthographic, drawMode);
+    disk(center, radius, centerIndex, materialIndex, &direction, false, queue);
 }
 
 void cylinder(
@@ -1731,15 +1782,8 @@ void cylinder(
     UINT materialIndex,
     triple* dir,
     bool core,
-    int imageWidth, 
-    int imageHeight, 
-    triple sceneMinBound, 
-    triple sceneMaxBound, 
-    bool remesh, 
-    bool orthographic,
-    DrawMode drawMode
+    const std::function<void(V3dObject&)>& queue
 ) {
-    (void)remesh;
     double a = 4.0/3.0*(std::sqrt(2.0)-1.0);
 
     std::array<triple, 16> unitcylinder = {
@@ -1785,7 +1829,7 @@ void cylinder(
             };
 
             V3dBezierPatch patch{ TPatch(unitcylinder), centerIndex, materialIndex };
-            patch.QueueMesh(imageWidth, imageHeight, sceneMinBound, sceneMaxBound, true, orthographic, drawMode);
+            queue(patch);
         }
     }
 
@@ -1797,7 +1841,7 @@ void cylinder(
         };
 
         V3dLineSegment line{ endpoints, centerIndex, materialIndex };
-        line.QueueMesh(imageWidth, imageHeight, sceneMinBound, sceneMaxBound, true, orthographic, drawMode);
+        queue(line);
     }
 }
 
@@ -1805,7 +1849,7 @@ void cylinder(
 V3dCylinder::V3dCylinder(
     xdr::ixstream& xdrFile, 
     V3D_BOOL doublePrecision)
-    : V3dObject{ ObjectTypes::CYLINDER } { 
+    : V3dPrimitive{ ObjectTypes::CYLINDER } { 
         center.x = readReal(xdrFile, doublePrecision);
         center.y = readReal(xdrFile, doublePrecision);
         center.z = readReal(xdrFile, doublePrecision);
@@ -1824,12 +1868,10 @@ V3dCylinder::V3dCylinder(
         xdrFile >> core;
     }
 
-void V3dCylinder::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) {
-    camp::materialIndex = materialIndex;
-
+void V3dCylinder::QueueParts(const QueuePart& queue) {
     triple direction{ polarAngle, azimuthalAngle, 0.0 };
 
-    cylinder(center, radius, height, centerIndex, materialIndex, &direction, core, imageWidth, imageHeight, sceneMinBound, sceneMaxBound, remesh, orthographic, drawMode);
+    cylinder(center, radius, height, centerIndex, materialIndex, &direction, core, queue);
 }
 
 class Rmf {
@@ -1951,16 +1993,8 @@ void tube(
     UINT centerIndex,
     UINT materialIndex,
     bool core,
-    int imageWidth, 
-    int imageHeight, 
-    triple sceneMinBound, 
-    triple sceneMaxBound, 
-    bool remesh, 
-    bool orthographic,
-    DrawMode drawMode
+    const std::function<void(V3dObject&)>& queue
 ) {
-    (void)remesh;
-
     std::vector<Rmf> r=rmf(v[0],v[1],v[2],v[3],std::vector<double>{0.0,1.0/3.0,2.0/3.0,1.0});
 
     double a = 4.0/3.0*(std::sqrt(2.0)-1.0);
@@ -2010,7 +2044,7 @@ void tube(
         };
 
         V3dBezierPatch patch{ Convert(s), centerIndex, materialIndex };
-        patch.QueueMesh(imageWidth, imageHeight, sceneMinBound, sceneMaxBound, true, orthographic, drawMode);
+        queue(patch);
 
     };
 
@@ -2028,14 +2062,14 @@ void tube(
         };
 
         V3dBezierCurve curve{ curveControlPoints, centerIndex, materialIndex };
-        curve.QueueMesh(imageWidth, imageHeight, sceneMinBound, sceneMaxBound, true, orthographic, drawMode);
+        queue(curve);
     }
 }
 
 V3dTube::V3dTube(
     xdr::ixstream& xdrFile, 
     V3D_BOOL doublePrecision)
-    : V3dObject{ ObjectTypes::TUBE } { 
+    : V3dPrimitive{ ObjectTypes::TUBE } { 
         for (UINT i = 0; i < 4; ++i) {
             controlPoints[i].x = readReal(xdrFile, doublePrecision);
             controlPoints[i].y = readReal(xdrFile, doublePrecision);
@@ -2050,9 +2084,7 @@ V3dTube::V3dTube(
         xdrFile >> core;
     }
 
-void V3dTube::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, triple sceneMaxBound, bool remesh, bool orthographic, DrawMode drawMode) {
-    camp::materialIndex = materialIndex;
-
+void V3dTube::QueueParts(const QueuePart& queue) {
     std::array<triple, 4> v = {
         triple{ controlPoints[0].x, controlPoints[0].y, controlPoints[0].z },
         triple{ controlPoints[1].x, controlPoints[1].y, controlPoints[1].z },
@@ -2060,7 +2092,7 @@ void V3dTube::QueueMesh(int imageWidth, int imageHeight, triple sceneMinBound, t
         triple{ controlPoints[3].x, controlPoints[3].y, controlPoints[3].z },
     };
 
-    tube(v, width, centerIndex, materialIndex, core, imageWidth, imageHeight, sceneMinBound, sceneMaxBound, remesh, orthographic, drawMode);
+    tube(v, width, centerIndex, materialIndex, core, queue);
 }
 
 
