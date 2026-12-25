@@ -940,7 +940,7 @@ std::unique_ptr<V3dFile> loadPrc(const uint8_t* data, std::size_t size, const Pd
         // gets half of the sum of their brightness. They are brighter at the top
         // left, so that all visible sides of a cube look different.
         const dvec3 bright{ -0.5, std::sqrt(0.75), 0.0 };
-        constexpr int count = 12;
+        constexpr int count = 24;
         for (int i = 0; i < count; ++i) {
             const double z = (i + 0.5) / count, r = std::sqrt(1.0 - z * z), angle = i * pi * (3.0 - std::sqrt(5.0));
             // Every light would be visible as a highlight on shiny surfaces. In
